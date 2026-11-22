@@ -62,7 +62,7 @@ ENV PATH="/app/bin:/app/.venv/bin:$PATH" \
 # the two stages end up on different Python versions.
 RUN /app/.venv/bin/vinted-bot --version && mkdir -p /data && chown vinted:vinted /data
 VOLUME ["/data"]
-
+USER 1000:1000
 # No USER line on purpose: the container starts as root only long enough for the wrapper
 # to hand /data to PUID:PGID (default 10001, the `vinted` user), then the app runs as that
 # user. Anyone who wants no root at all can set `user: "10001:10001"` instead.
