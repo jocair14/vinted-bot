@@ -9,9 +9,9 @@
     <p>Changes save as you make them.</p>
   </div>
 </div>
-<div class="settings">
+<div class="settings" data-tabs>
   <nav class="snav" aria-label="Settings sections">
-    {% for id, label, ic in [("general", "General", "settings"), ("vinted", "Connection to Vinted", "activity"), ("phone", "Open on your phone", "smartphone"), ("access", "Password", "lock"), ("updates", "Updates", "download"), ("data", "Your data", "server"), ("blocked", "Blocked sellers", "ban"), ("advanced", "Advanced", "sliders-horizontal"), ("support", "Help keep it free", "heart"), ("about", "About and legal", "info")] %}
+    {% for id, label, ic in [("general", "General", "settings"), ("vinted", "Connection to Vinted", "activity"), ("ai", "AI verdict", "sparkles"), ("phone", "Open on your phone", "smartphone"), ("access", "Password", "lock"), ("updates", "Updates", "download"), ("data", "Your data", "server"), ("excluded", "Left-out words", "filter"), ("blocked", "Blocked sellers", "ban"), ("advanced", "Advanced", "sliders-horizontal"), ("about", "About and legal", "info")] %}
     <a href="#{{ id }}"{% if loop.first %} aria-current="true"{% endif %}>{{ ui.icon(ic) }}{{ label }}</a>
     {% endfor %}
   </nav>
@@ -25,7 +25,18 @@
         <div class="set"><div class="set__text"><span class="t-h3" id="theme-l">Appearance</span><span class="t-sm">Match device follows your computer's light or dark setting.</span></div>
           <div class="seg" role="radiogroup" aria-labelledby="theme-l">{% for v, l, ic in [("light", "Light", "sun"), ("dark", "Dark", "moon"), ("system", "Match device", "")] %}<label><input type="radio" name="theme" value="{{ v }}"{% if prefs.theme == v %} checked{% endif %} data-setting="theme">{% if ic %}{{ ui.icon(ic, "i-sm") }}{% endif %}{{ l }}</label>{% endfor %}</div></div>
         <div class="set"><div class="set__text"><span class="t-h3">Sound for new finds</span><span class="t-sm">A short chime while a vinted-bot tab is open on this device.</span></div><label class="switch"><input type="checkbox" data-sound-switch aria-label="Sound for new finds"></label></div>
+        <div class="set"><div class="set__text"><span class="t-h3">Show deal badges</span><span class="t-sm">"24% under typical" on finds and in your alerts, when a listing is well under what the search usually sees. Choosing which alerts to send by price still works with this off.</span></div><label class="switch"><input type="checkbox" data-setting="deal_badges"{% if prefs.deal_badges %} checked{% endif %} aria-label="Show deal badges"></label></div>
         <div class="set"><div class="set__text"><span class="t-h3">Pop-ups for new finds</span><span class="t-sm" data-notify-state>When this tab is in the background. Your browser asks once.</span></div><button class="btn btn--secondary btn--sm" type="button" data-notify-allow>Allow</button></div>
+        {% if machine.login is not none %}
+        <div class="set"><div class="set__text"><span class="t-h3">Start by itself when you {{ machine.login_word }}</span><span class="t-sm">So alerts keep coming after this computer restarts. Off: open vinted-bot yourself after a restart.</span></div><label class="switch"><input type="checkbox" data-setting="start_at_login"{% if machine.login %} checked{% endif %} aria-label="Start by itself when you {{ machine.login_word }}"></label></div>
+        {% endif %}
+        {% if machine.keep_awake is not none %}
+        <div class="set"><div class="set__text"><span class="t-h3">Keep this Mac awake while it's plugged in</span><span class="t-sm">Alerts stop while a Mac sleeps. Only while it's on power and vinted-bot runs; closing a MacBook's lid still puts it to sleep.</span></div><label class="switch"><input type="checkbox" data-setting="keep_awake"{% if machine.keep_awake %} checked{% endif %} aria-label="Keep this Mac awake while it's plugged in"></label></div>
+        {% endif %}
+        <div class="set"><div class="set__text"><span class="t-h3">Use it like an app</span><span class="t-sm">Give this page its own window and icon. In Chrome or Edge: the install button at the end of the address bar. In Safari on a Mac: File, Add to Dock. On a phone: Share (or ⋮), Add to Home Screen.</span></div></div>
+        {% if can_stop %}
+        <div class="set"><div class="set__text"><span class="t-h3">Stop vinted-bot</span><span class="t-sm">No checks and no alerts, even after this computer restarts. {{ how_to_start }}</span></div><button class="btn btn--secondary btn--sm" type="button" data-confirm="stop-app" data-action="/settings/stop">{{ ui.icon("power", "i-sm") }}Stop</button></div>
+        {% endif %}
       </div>
     </section>
 
@@ -56,6 +67,34 @@
           </div>
         </div>
         {{ ui.mags("worried" if trouble else "watch", "diag__mags") }}
+      </div>
+    </section>
+
+    <section class="ssec" id="ai" aria-labelledby="h-ai">
+      <h2 class="t-h2" id="h-ai">AI verdict</h2>
+      <p>Optional. A language model reads each new find of a search you gave a wish, and adds one line to its alert: a match, a maybe or not it, with a fair price. The alert never waits for it unless that search asks to.</p>
+      <div class="card">
+        {% if ai.connected %}
+        <div class="set"><div class="set__text"><span class="t-h3">{{ ai.label }} connected</span><span class="t-sm">{{ ai.model }}{% if ai.key %} · key {{ ai.key }}{% endif %}{% if ai.slow %} · runs on this computer, so a verdict can take a while{% endif %}</span></div>
+          <div class="btn-row">
+            <form method="post" action="/settings/ai/test" data-ai-test><button class="btn btn--secondary btn--sm" type="submit">{{ ui.icon("zap", "i-sm") }}Test</button></form>
+            <button class="btn btn--ghost btn--sm" type="button" data-open="ai-connect">Change</button>
+            <form method="post" action="/settings/ai/disconnect"><button class="btn btn--ghost btn--sm" type="submit">Disconnect</button></form>
+          </div></div>
+        <div class="set"><div class="set__text"><span class="t-h3">Today</span><span class="t-sm">{{ ai.today_count }} {{ "verdict" if ai.today_count == 1 else "verdicts" }}, ${{ "%.4f"|format(ai.today_spent) }}{% if ai.budget is not none %} of the ${{ "%.2f"|format(ai.budget) }} daily limit{% endif %}. Only providers that report a cost count, OpenRouter among them.</span></div></div>
+        <form class="set set--wide" data-post action="/settings/ai" data-done="AI settings saved." novalidate>
+          <div class="set__text"><label class="t-h3" for="ai-budget">Daily limit and language</label><span class="t-sm">Past the limit, alerts go out without a verdict until midnight. Leave it empty for no limit. The verdict is written in the language you pick.</span></div>
+          <div class="field"><div class="row" style="flex-wrap:nowrap"><span class="t-sm">$</span><input class="input" id="ai-budget" name="daily_budget" type="text" inputmode="decimal" style="width:90px" value="{{ '%.2f'|format(ai.budget) if ai.budget is not none else '' }}">
+            <label class="sr-only" for="ai-lang">Language</label><select class="select" id="ai-lang" name="language" style="width:auto">{% for code, name in ai.languages.items() %}<option value="{{ code }}"{% if code == ai.language %} selected{% endif %}>{{ name }}</option>{% endfor %}</select>
+            <button class="btn btn--secondary btn--sm" type="submit">Save</button></div>
+            <p class="help help--error" data-form-error hidden></p></div>
+        </form>
+        <div class="set"><div class="set__text"><span class="t-h3">Use it on a search</span><span class="t-sm">Edit a search, describe what you want under AI verdict, and choose whether the AI adds its verdict to alerts or only lets matches through.</span></div><a class="btn btn--ghost btn--sm" href="/searches">Searches</a></div>
+        {% else %}
+        <div class="set"><div class="set__text"><span class="t-h3">Connect OpenRouter</span><span class="t-sm">{% if ai.can_connect_openrouter %}One click. Sign in at OpenRouter (or make an account and add some credit), then press Authorize. It makes a key for vinted-bot alone, with a $5 spending limit you can change there. The model is Claude Haiku 5.5.{% else %}OpenRouter can only send you back to a page on the computer vinted-bot runs on. Open the dashboard there to connect in one click, or paste an OpenRouter key under Other ways.{% endif %}</span></div>
+          {% if ai.can_connect_openrouter %}<form method="post" action="/settings/ai/openrouter"><button class="btn btn--primary btn--sm" type="submit">{{ ui.icon("sparkles", "i-sm") }}Connect OpenRouter</button></form>{% endif %}</div>
+        <div class="set"><div class="set__text"><span class="t-h3">Other ways</span><span class="t-sm">A key from OpenAI, Google Gemini or Groq, Ollama or LM Studio on this computer, the Codex CLI with your ChatGPT plan, or a command of your own.</span></div><button class="btn btn--secondary btn--sm" type="button" data-open="ai-connect">Choose</button></div>
+        {% endif %}
       </div>
     </section>
 
@@ -141,6 +180,23 @@
       </div>
     </section>
 
+    <section class="ssec" id="excluded" aria-labelledby="h-excluded">
+      <h2 class="t-h2" id="h-excluded">Words left out of every search</h2>
+      <p>Listings with one of these words in the title or brand never alert you, in any search. Add a price to leave a word out only above it: <b>pokemon &gt; 15</b> skips Pokémon listings over 15 and keeps the cheaper ones. Prices include buyer protection.</p>
+      <form class="card" method="post" action="/settings/excluded">
+        <div class="set set--stack">
+          <div class="field" style="margin:0">
+            <label class="label" for="excl">Words</label>
+            <div class="tokens" data-tokens="no">
+              <input type="hidden" name="words" value="{{ excluded }}" data-token-value>
+              <input id="excl" type="text" placeholder="Add a word, like replica" autocomplete="off">
+            </div>
+          </div>
+          <div class="row"><button class="btn btn--secondary btn--sm" type="submit">Save words</button></div>
+        </div>
+      </form>
+    </section>
+
     <section class="ssec" id="blocked" aria-labelledby="h-blocked">
       <h2 class="t-h2" id="h-blocked">Blocked sellers</h2>
       <p>You never get alerts for these sellers, in any search. Block one from any find's menu.</p>
@@ -163,6 +219,7 @@
         {% if not access.container %}
         <div class="set"><div class="set__text"><span class="t-h3">Run it day and night</span><span class="t-sm">Searches only run while this computer is on and awake. A Raspberry Pi or home server keeps it going without your laptop.</span></div><a class="btn btn--ghost btn--sm" href="{{ self_hosting }}" target="_blank" rel="noopener">See the guide</a></div>
         {% endif %}
+        <div class="set"><div class="set__text"><span class="t-h3">Share usage statistics</span><span class="t-sm">Counts and error reports that help find and fix problems. <a href="https://github.com/jasp-nerd/vinted-bot/blob/main/docs/telemetry.md" target="_blank" rel="noopener">What's sent</a>{% if telemetry.from_env %} · Set by VINTED_BOT_TELEMETRY{% endif %}</span></div>{% if not telemetry.from_env %}<label class="switch"><input type="checkbox" data-setting="telemetry"{% if telemetry.on %} checked{% endif %} aria-label="Share usage statistics"></label>{% endif %}</div>
         <details class="set set--stack envlist" data-collapse-sm>
           <summary class="set__text"><span class="t-h3">{{ ui.icon("chevron-right", "i-sm") }}Settings from the environment</span><span class="t-sm">Everything else that shapes vinted-bot, for people who run it on a server. Nobody needs to change these. {% if access.container %}They're set in the container's environment (the app's settings in a NAS app store, or <span class="code">environment:</span> in docker-compose.yml) and take effect when the container is recreated, with <span class="code">docker compose up -d</span> for example; a plain restart keeps the old values.{% else %}They're set as environment variables or in a .env file in the folder vinted-bot starts from, and take effect at the next start.{% endif %}</span></summary>
           <dl class="envlist__rows">
@@ -174,7 +231,6 @@
       </div>
     </section>
 
-    <div class="ssec" id="support">{{ support.block("settings") }}</div>
 
     <section class="ssec" id="about" aria-labelledby="h-about">
       <h2 class="t-h2" id="h-about">About and legal</h2>
@@ -189,18 +245,44 @@
         <div class="set"><div class="set__text"><span class="t-h3">Get in touch</span><span class="t-sm">Something broken, or missing? I read every report.</span></div><div class="btn-row"><a class="btn btn--secondary btn--sm" href="{{ links.issue }}" target="_blank" rel="noopener">{{ ui.icon("flag", "i-sm") }}Report a problem</a><a class="btn btn--ghost btn--sm" href="{{ links.sponsors }}" target="_blank" rel="noopener">{{ ui.icon("heart", "i-sm") }}Sponsor on GitHub</a></div></div>
       </div>
     </section>
+
+    <div class="settings__support">{{ support.block("settings") }}</div>
   </div>
 </div>
 {% endblock %}
 {% block modals %}
+<dialog class="modal" id="stop-app" aria-labelledby="sa-title">
+  <form method="post" data-confirm-form>
+    <div class="modal__head"><h2 class="t-h2" id="sa-title">Stop vinted-bot?</h2><button class="btn btn--icon" type="button" data-close aria-label="Close">{{ ui.icon("x") }}</button></div>
+    <div class="modal__body"><p>It stops checking your searches and sending alerts, even after this computer restarts. Your searches and finds are kept. {{ how_to_start }}</p></div>
+    <div class="modal__foot"><button class="btn btn--secondary" type="button" data-close>Keep it running</button><button class="btn btn--danger" type="submit">Stop</button></div>
+  </form>
+</dialog>
 {% if not access.container and not access.host_from_env %}{{ ph.dialogs(access, suggested_password) }}{% endif %}
+<dialog class="modal" id="ai-connect" aria-labelledby="ac-title">
+  <form data-post action="/settings/ai" data-done="Connected. Press Test to check it." data-ai-form novalidate>
+    <div class="modal__head"><h2 class="t-h2" id="ac-title">Connect a model</h2><button class="btn btn--icon" type="button" data-close aria-label="Close">{{ ui.icon("x") }}</button></div>
+    <div class="modal__body stack">
+      <div class="field"><label class="label" for="ac-preset">Provider</label>
+        <select class="select" id="ac-preset" name="preset">{% for p in ai.presets %}<option value="{{ p.id }}" data-fields="{{ p.fields }}" data-model="{{ p.model }}" data-url="{{ p.url }}" data-key-url="{{ p.key_url or '' }}"{% if p.id == (ai.preset or "openrouter") %} selected{% endif %}>{{ p.label }}</option>{% endfor %}</select></div>
+      <div class="field" data-ai-for="url"><label class="label" for="ac-url">Address</label><input class="input" id="ac-url" name="base_url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…/v1"><p class="help">Ends in /v1 for most services. Leave it empty for the usual address of Ollama or LM Studio on this computer.</p></div>
+      <div class="field" data-ai-for="key"><label class="label" for="ac-key">Key</label><input class="input code-input" id="ac-key" name="api_key" type="password" autocomplete="off" spellcheck="false"{% if ai.key %} placeholder="Leave empty to keep {{ ai.key }}"{% endif %}><p class="help">Kept in vinted-bot's database on this computer and never shown again in full. <a href="#" data-ai-key-link target="_blank" rel="noopener" hidden>Make a key</a></p></div>
+      <div class="field" data-ai-for="model"><label class="label" for="ac-model">Model</label><input class="input" id="ac-model" name="model" type="text" list="ac-models" autocomplete="off" spellcheck="false"><datalist id="ac-models"></datalist><p class="help" data-ai-local>Leave it empty for the one shown.</p></div>
+      <div class="field" data-ai-for="command"><label class="label" for="ac-command">Command</label><input class="input code-input" id="ac-command" name="command" type="text" autocomplete="off" spellcheck="false" placeholder="{{ ai.command_example }}"><p class="help">Run without a shell. It gets the question on standard input and prints the verdict as JSON. {schema_file}, {schema} and {model} are filled in.</p></div>
+      <input type="hidden" name="daily_budget" value="{{ '%.2f'|format(ai.budget) if ai.connected and ai.budget is not none else ('' if ai.connected else '%.2f'|format(ai.default_budget)) }}">
+      <input type="hidden" name="language" value="{{ ai.language or 'en' }}">
+      <p class="help help--error" data-form-error hidden></p>
+    </div>
+    <div class="modal__foot"><button class="btn btn--secondary" type="button" data-close>Cancel</button><button class="btn btn--primary" type="submit">Connect</button></div>
+  </form>
+</dialog>
 <dialog class="modal" id="pw-set" aria-labelledby="ps-title">
   <form data-post action="/settings/password" data-done="Password set. Each browser asks for it once." novalidate>
     <div class="modal__head"><h2 class="t-h2" id="ps-title">Set a password</h2><button class="btn btn--icon" type="button" data-close aria-label="Close">{{ ui.icon("x") }}</button></div>
     <div class="modal__body stack">
       <div class="field"><label class="label" for="ps-new">New password</label>
         <div class="row" style="flex-wrap:nowrap"><input class="input grow code-input" id="ps-new" name="new_password" type="text" autocomplete="new-password" autocapitalize="off" spellcheck="false" value="{{ suggested_password }}"><button class="btn btn--secondary" type="button" data-copy-input="ps-new">{{ ui.icon("copy", "i-sm") }}Copy</button></div>
-        <p class="help">We made one up; type your own if you like, at least 8 characters. Write it down now: it isn't shown again.</p></div>
+        <p class="help">We made one up; type your own if you like, at least {{ min_password }} characters. Write it down now: it isn't shown again.</p></div>
       <p class="help help--error" data-form-error hidden></p>
     </div>
     <div class="modal__foot"><button class="btn btn--secondary" type="button" data-close>Cancel</button><button class="btn btn--primary" type="submit">Set password</button></div>

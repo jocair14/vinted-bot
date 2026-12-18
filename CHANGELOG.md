@@ -6,6 +6,280 @@ becomes the text of its GitHub release, so write it for the people running the a
 
 ## [Unreleased]
 
+## [2.7.2] - 2026-12-17
+
+### Fixed
+
+- **Brands with a short name can be found.** Typing "Rab" under Brand showed Paco Rabanne and
+  Peter Rabbit but not Rab itself. The brand you typed in full now comes first, and the list
+  can be longer than the 10 brands Vinted suggests.
+  ([#74](https://github.com/jasp-nerd/vinted-bot/issues/74))
+
+## [2.7.1] - 2026-12-17
+
+### Added
+
+- **Each search in its own Discord channel, from one place.** A webhook can only post to its
+  own channel and that channel's threads. Set up a Discord bot once, under Alerts, and any
+  search can post to any channel, thread or forum post in your server: paste its link under
+  "Where alerts go". Your webhook stays as it is, for everything else. The dashboard walks
+  you through it in about five minutes.
+- **Send a test to a search's own channel, thread or topic**, next to the field, before you
+  save it.
+
+### Fixed
+
+- **Alerts are no longer lost when a Discord thread or Telegram topic can't be posted to**,
+  because it was deleted or closed, or the link was to another channel. They go to the main
+  channel instead, and a message there says what is wrong. Saving a search now checks the
+  Discord link too.
+
+## [2.7.0] - 2026-12-17
+
+### Added
+
+- **See what's already on Vinted for a search**
+  ([#61](https://github.com/jasp-nerd/vinted-bot/issues/61), thanks @Valendrew). Alerts
+  only cover what's listed after you add a search. **Available now** on a search's page
+  shows what matches at this moment, cheapest first, by your filters on price, words and
+  condition. It reads one page per country site, only when you open it, and says when there
+  may be more. After Vinted refuses a request, it pauses for ten minutes, or longer if
+  Vinted asks.
+
+### Changed
+
+- **The speed limit covers every request to Vinted**, not just searches
+  ([#62](https://github.com/jasp-nerd/vinted-bot/issues/62), thanks @Valendrew). Seller
+  profiles, listing pages, new sessions and the search editor's lookups used to go out on
+  top of `VINTED_BOT_MAX_SEARCHES_PER_S`, so lowering it after Vinted blocked you did less
+  than it promised. Most setups won't notice. If yours makes close to 8 requests a second,
+  checks come a little less often; what an alert is waiting for gets a head start.
+
+### Fixed
+
+- **The Finds page stays fast when you leave it open**
+  ([#64](https://github.com/jasp-nerd/vinted-bot/issues/64), thanks @HMD-RT). It kept every
+  new find and its photo until the browser slowed down. It now holds on to the newest ones
+  and lets go of the oldest; **Show older finds** brings those back.
+- **Finds sorted by price or deal stay sorted.** New finds used to land on top whatever
+  they cost. They still pop up as they come in; reload the page to see them in place.
+
+## [2.6.0] - 2026-12-07
+
+### Added
+
+- **Choose what each place's alerts show.** On the Alerts page, open **What alerts show**
+  on a Telegram, Discord, ntfy or Apprise place and tick the parts you want: the photo,
+  the typical price and deal badge, the margin, size, condition, brand, seller, favourites,
+  where and when it was found, the search name, and each button. The sample next to it
+  follows your choice. Three parts are off by default because each costs a request to
+  Vinted per alert: the **description**, the **shipping cost** and the **seller's country**.
+  If Vinted is slow to answer, the alert goes out without them rather than late.
+- **One Discord webhook, a thread per search.** When a search sends to Discord, paste a
+  link to a thread (right-click it, Copy Link) or its number under the place, and that
+  search's alerts go to that thread. Telegram groups with topics work the same way. Threads
+  are kept when you duplicate a search.
+- **Price rules on words to skip.** `pokemon > 15` skips Pokémon listings over 15 and keeps
+  the cheaper ones; `< 5` works the other way. The price is the one you pay, buyer
+  protection included, in the search's currency.
+- **Words left out of every search,** in Settings. A word there, with or without a price
+  rule, applies to every search, so you don't have to add "replica" to each one.
+- **Skip business sellers,** a switch on a search next to the other seller filters, and
+  `--skip-business` on the command line.
+
+### Fixed
+
+- **Searches by ISBN find what Vinted finds again**
+  ([#55](https://github.com/jasp-nerd/vinted-bot/issues/55), thanks @Valendrew). To get
+  fresh results past Vinted's two-minute search cache, vinted-bot padded the search words
+  with spaces, which broke Vinted's ISBN lookup. It now nudges the lowest price by a
+  fraction of a cent instead, which leaves the words alone and changes no result.
+
+## [2.5.1] - 2026-12-06
+
+### Added
+
+- **Telegram suggests the bot's commands** when you type `/` in a chat with it
+  ([#52](https://github.com/jasp-nerd/vinted-bot/issues/52)). The menu is registered at
+  every start.
+
+### Fixed
+
+- **Telegram commands come back after a network that was down at startup**
+  ([#50](https://github.com/jasp-nerd/vinted-bot/issues/50)). After a reboot where the
+  network came up a little late, /status, /list and the buttons on alerts got no answer
+  until the app restarted. The bot now tries again, waiting longer each time, up to five
+  minutes.
+- **A delivered Telegram status notice no longer logs an error**
+  ([#51](https://github.com/jasp-nerd/vinted-bot/issues/51)), which made Telegram look
+  broken while every notice arrived.
+
+## [2.5.0] - 2026-12-04
+
+### Added
+
+- **AI verdict, optional and off by default.** Write what you want in a search's
+  editor, in your own words, and a language model reads each new find and adds a line to
+  its alert: a match, a maybe or not it, why, and a fair price for the total with buyer
+  protection, plus anything worth checking. The alert goes out first; Telegram and
+  Discord alerts are edited when the verdict arrives, and finds get an AI chip in the
+  dashboard. "Only alert on a match" waits at most 8 seconds and lists what it skipped
+  under Not sent. Connect OpenRouter in one click in Settings, AI verdict (Claude Haiku
+  5.5 by default), paste a key from OpenAI, Gemini or Groq, use Ollama or LM Studio on
+  your own computer, or the Codex CLI with a ChatGPT plan. A daily spending limit of $0.50
+  is on by default, and verdicts can be in English, French or Dutch. Webhooks get the
+  verdict as `ai`. See [docs/ai.md](docs/ai.md).
+- **Add to a group** and **Add to a channel** buttons when connecting Telegram, and
+  channels can be connected at all. The code to send names the bot, so it reaches it in a
+  group that has other bots in it.
+
+### Changed
+
+- **A search is called stuck after an hour with nothing new, not ten minutes,** and
+  vinted-bot only says so instead of also starting a fresh Vinted session. Narrow searches
+  go ten minutes without a listing all the time, so most setups got the warning daily. Set
+  `VINTED_BOT_WATCHDOG_ACTION=rotate` for the old behaviour.
+
+### Fixed
+
+- **The dashboard works again on a fresh install.** Every page said "Internal Server
+  Error" since a library vinted-bot uses (opentelemetry-api 1.46) changed under FastAPI
+  on 4 December. vinted-bot doesn't use that part of FastAPI, so it is now switched off.
+- **Alerts whose sender crashed are tried again** instead of waiting, marked as sending,
+  until the next restart, by which time they had usually expired.
+- **A search Vinted keeps refusing is paused** with a status notice and the reason on its
+  page. A search whose filters Vinted turns down, or an endpoint Vinted moved, was asked
+  again every few seconds forever; both now back off.
+- **The health check only stays green while searches are being checked.** Docker's health
+  check and an uptime monitor stayed green while every search had stopped.
+- **A session made through a proxy stays on that proxy after a restart**, instead of its
+  cookie being replayed from your own address. Only a fingerprint of the proxy is stored,
+  never its address, which can hold a password.
+- **Duplicating a search, switching a place off and adding a search can no longer be left
+  half-done** by a crash, and the command line adding the same link at the same moment as
+  the dashboard can't make two copies. A half-duplicated search could send to every place.
+- **The dashboard reads the database apart from the writer**, so it never shows something
+  a moment before it is undone, and isn't held up by every write.
+- **Pruning old listings keeps one an alert is still waiting to send.**
+- **A webhook's answer is taken for what it means.** A 400 was retried six times with the
+  same payload, a 401 or 403 never switched the place off, and a 429's Retry-After was
+  ignored. A 408 or 425 is tried again.
+- **An Apprise place with several addresses no longer sends an alert twice** to the
+  services that got it when another failed.
+- **Telegram is paced per chat**, so two topics of one group no longer send twice what
+  Telegram allows that group, and a digest counts as one message against the bot's
+  budget, not one per listing.
+- **A Telegram place keeps its choices** (which deals, the style) when its chat sends the
+  pairing code.
+- **Cheapest and Best deal sort every stored find**, not only the newest 240, and a page
+  of finds no longer comes up short when it held a blocked seller's listings.
+- **Settings asks for the password length it actually requires** (10 characters, not 8).
+- **A form saved without JavaScript comes back to its page** with the outcome shown,
+  instead of a page of raw JSON.
+- **Setup no longer carries webhook links and email passwords from step to step in the
+  page**; they stay on the server until setup saves them.
+- A busy setup writes to the database less: a session's request count at most once a
+  minute, and the id clock's latest time without a scan on every check.
+- **All photos on Telegram shows every photo.** Vinted's search gives only a listing's
+  first photo, so a place set to All photos showed one. It now reads each listing's page
+  for the rest, which makes those alerts a moment slower; if the page can't be read, the
+  alert goes with the one photo. The option is new, so it stays off unless you choose it.
+- **Telegram places can be told apart**
+  ([#39](https://github.com/jasp-nerd/vinted-bot/issues/39)). The name typed when adding
+  one is kept, a place left unnamed is named after its chat, and each says which chat it
+  is: "Private chat: Anna", "Group: Family group, topic Sneakers". A place added earlier
+  gets its chat's name the next time vinted-bot starts, and every place can be renamed
+  under its Options.
+- **Busy Telegram and Discord setups no longer lose alerts to rate limits.** Being asked
+  to wait counted as a failed try, so a setup sending more than Telegram allows gave up on
+  alerts that only needed to wait their turn. They now wait, and expire if they wait too
+  long.
+- **A refused Vinted homepage no longer stops every search on that site.** When a search
+  went quiet, vinted-bot dropped the session all searches were using before it had a new
+  one, and tried again every two minutes while Vinted kept refusing. It now keeps the
+  working session until a new one is ready, and tries once.
+- A Telegram group keeps getting alerts after Telegram turns it into a supergroup (it does
+  that when a group gets topics or a public link), instead of every alert being refused.
+- "Send a test" on a place set to All photos shows a slideshow. The test listing had a
+  single photo, so the test looked as if that setting did nothing.
+- Deleting a search while it was being checked logged a crash.
+- On Windows, a browser leaving the dashboard mid-page printed a long error that meant
+  nothing.
+
+## [2.4.0] - 2026-11-26
+
+vinted-bot is easier to get back to and to keep up to date: an icon opens the dashboard,
+Stop in Settings keeps it stopped, and installs from the installers update themselves at
+night. Message seller works again, and Buy, which Vinted no longer allows a link to, is
+gone. Windows got a round of fixes thanks to its first testers.
+
+### Added
+
+- **A vinted-bot icon to open it again.** The installers (and installs that update
+  themselves) put one in Applications and Launchpad on a Mac, the Start menu and the
+  desktop on Windows, and the apps menu on Linux. It opens the dashboard, starting
+  vinted-bot first if it isn't running. Typing `vinted-bot` does the same.
+- **Stop vinted-bot**, in Settings, General, or `vinted-bot stop`. It stays stopped, even
+  after a restart, until you open it again.
+- New commands: `vinted-bot start`, `restart`, `logs` and `address`. `address` shows
+  where to open the dashboard with a QR code for your phone, and `--allow-network` lets
+  your phone in (with a password).
+- **Installing on a Raspberry Pi over SSH** offers to let your phone open the dashboard,
+  and prints its address and a QR code, instead of an SSH tunnel.
+- **Telegram `/dashboard`** replies with the link to your dashboard, or how to open it
+  on your phone.
+- The dashboard can be installed as an app with its own window and icon (Settings,
+  General, "Use it like an app"), and says how to start vinted-bot when it isn't running.
+- Setup's last screen says how to get back to the dashboard later.
+- **Setup can skip the search step** ("No search in mind yet? Skip this step"), for
+  setting up alerts first and adding a search later.
+- **Settings, General: "Show deal badges"** turns off the "24% under typical" badge on
+  finds and in alerts. Choosing which alerts to send by price still works.
+- **New installs from the installers update themselves**, between 4 and 5 at night, like
+  most apps that run in the background. Switch it off in Settings, Updates. Existing
+  installs keep what they had.
+- **A status alert when a new version is out**, once per release, saying how to install
+  it. Until now only the dashboard said so.
+- `vinted-bot --version`, `vinted-bot status` and `/api/health` say when a newer version is
+  out and how to get it, for scripts and AI assistants that look after the app.
+- Usage statistics and error reports, to help find and fix problems sooner. What's
+  in them, and how to turn them off, is in [docs/telemetry.md](docs/telemetry.md).
+
+### Fixed
+
+- The Windows installer said "It installed, but didn't start" although vinted-bot was
+  running: it checked too quickly for Windows, which tries IPv6 first.
+- Installs that updated themselves now stay stopped when stopped; their start-at-login
+  entry from an older installer is brought up to date.
+- **Message seller** in alerts and on the dashboard opened a page Vinted had removed. It
+  now starts a new message to the seller about that listing.
+- **Buy** opened "Page not found", so it is gone. Vinted only creates a checkout page
+  when you press Buy now on the listing, so no link can open checkout directly. Alerts and
+  the dashboard now offer Open on Vinted, where Buy now is one tap, and Message seller.
+  The webhook's `links.buy` stays, pointing at the listing.
+- **Windows:** a user folder with letters like "ü" in its name no longer breaks
+  installing, updating or making the icons.
+- **Windows:** vinted-bot no longer opens a PowerShell window at sign-in on Windows 11,
+  where closing it stopped vinted-bot. Copies that update themselves get the new Startup
+  shortcut too.
+- **Windows:** when the icon can't start vinted-bot, it says why in a message instead of
+  doing nothing, and writes the details to `vinted-bot-icon.log` next to the database.
+- **Windows:** the log file is written as UTF-8, so listing titles in Polish, Czech or
+  Lithuanian, and emoji, read correctly in `vinted-bot logs`.
+
+### Changed
+
+- **The installers ask nothing on a Mac or Windows PC.** Starting at login, and on a Mac
+  staying awake while plugged in, are on by default and are switches in Settings, General,
+  and on setup's last screen, where each is explained. On a Pi installed over SSH, the one
+  remaining question explains how to answer it.
+- **Only one copy runs at a time.** Starting a second one says where the first is
+  instead of checking the same searches twice.
+- Alerts' **Dashboard** button now appears when your phone may open the dashboard
+  (Settings, Open on your phone), pointing at this computer's address on your Wi-Fi.
+- **Settings shows one section at a time.** Pick it in the menu on the left; the request
+  for support sits under each section instead of in a section of its own.
+
 ## [2.3.0] - 2026-11-22
 
 Alerts are much faster: a new listing usually reaches you 15 to 35 seconds after the seller
@@ -360,7 +634,14 @@ First version, never tagged as a release: polling with a stale-catalog watchdog,
 the total price including buyer protection, Discord, Telegram, ntfy, RSS and webhook
 delivery through a reliable outbox, and a web dashboard.
 
-[Unreleased]: https://github.com/jasp-nerd/vinted-bot/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/jasp-nerd/vinted-bot/compare/v2.7.2...HEAD
+[2.7.2]: https://github.com/jasp-nerd/vinted-bot/compare/v2.7.1...v2.7.2
+[2.7.1]: https://github.com/jasp-nerd/vinted-bot/compare/v2.7.0...v2.7.1
+[2.7.0]: https://github.com/jasp-nerd/vinted-bot/compare/v2.6.0...v2.7.0
+[2.6.0]: https://github.com/jasp-nerd/vinted-bot/compare/v2.5.1...v2.6.0
+[2.5.1]: https://github.com/jasp-nerd/vinted-bot/compare/v2.5.0...v2.5.1
+[2.5.0]: https://github.com/jasp-nerd/vinted-bot/compare/v2.4.0...v2.5.0
+[2.4.0]: https://github.com/jasp-nerd/vinted-bot/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/jasp-nerd/vinted-bot/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/jasp-nerd/vinted-bot/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/jasp-nerd/vinted-bot/compare/v2.1.0...v2.2.0

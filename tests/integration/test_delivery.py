@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from decimal import Decimal
 from typing import Any
@@ -11,13 +12,16 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from tests.conftest import telegram_message
 from vinted_bot import managed
 from vinted_bot.botctl.telegram_bot import claim_pairing, create_pairing
 from vinted_bot.config import Settings
 from vinted_bot.db import Database
-from vinted_bot.db.repo import STATUS_NOTICES_KEEP, Query, Repo
-from vinted_bot.deliver.dispatcher import MAX_ATTEMPTS, Dispatcher
-from vinted_bot.vinted.models import Item
+from vinted_bot.db.repo import STATUS_NOTICES_KEEP, Query, Repo, RouteThread
+from vinted_bot.deliver.dispatcher import MAX_ATTEMPTS, Dispatcher, Routing
+from vinted_bot.telemetry import recorder
+from vinted_bot.vinted.errors import BlockedError
+from vinted_bot.vinted.models import Item, ItemSnapshot
 
 
 def listing(item_id: int) -> Item:
@@ -187,6 +191,28 @@ async def test_a_failing_endpoint_is_retried_then_given_up_on(
     assert row["status"] == "failed"
 
 
+async def test_being_asked_to_slow_down_never_gives_up_on_an_alert(
+    repo: Repo, settings: Settings
+) -> None:
+    query = await a_search(repo)
+    destination_id = await repo.add_destination(
+        kind="discord", name="test", config={"webhook_url": "https://discord.test/hook"}
+    )
+    await repo.record_new_items(query, [listing(1), listing(2)], [destination_id])
+
+    slow_down = httpx.Response(429, json={"retry_after": 0.01, "global": False})
+    endpoint = FakeEndpoint(*[slow_down for _ in range(MAX_ATTEMPTS + 2)])
+    dispatcher = make_dispatcher(repo, settings, endpoint)
+
+    for _ in range(MAX_ATTEMPTS + 3):
+        await dispatcher.drain()
+        await _make_everything_due(repo)
+
+    db = repo._db  # the test asserts on stored state on purpose
+    statuses = await db.fetch_all("SELECT status FROM outbox")
+    assert [row["status"] for row in statuses] == ["sent", "sent"]
+
+
 async def test_a_dead_destination_is_switched_off(repo: Repo, settings: Settings) -> None:
     query = await a_search(repo)
     destination_id = await repo.add_destination(
@@ -274,6 +300,62 @@ async def test_a_telegram_destination_without_a_token_is_reported_not_retried(
     assert destination.active is False
 
 
+async def test_all_photos_are_read_once_and_kept_with_the_listing(
+    repo: Repo, settings: Settings
+) -> None:
+    query = await a_search(repo)
+    destination_id = await repo.add_destination(
+        kind="telegram", name="Me", config={"chat_id": "123", "style": "gallery"}
+    )
+    await managed.set_telegram_token(repo, "111111:" + "a" * 35)
+    await repo.record_new_items(query, [listing(1)], [destination_id])
+    photos = tuple(f"https://images1.vinted.net/1-{n}.jpeg" for n in range(3))
+    pages: list[int] = []
+
+    async def item_snapshot(tld: str, item_id: int) -> ItemSnapshot:
+        pages.append(item_id)
+        return ItemSnapshot(item_id=item_id, tld=tld, status="available", photo_urls=photos)
+
+    endpoint = FakeEndpoint()
+    dispatcher = Dispatcher(
+        repo=repo,
+        settings=settings,
+        stop=asyncio.Event(),
+        work_available=asyncio.Event(),
+        client=endpoint.client(),
+        item_snapshot=item_snapshot,
+    )
+
+    assert await dispatcher.drain() == 1
+    stored = await repo._db.fetch_value("SELECT photo_urls_json FROM items WHERE item_id = 1")
+    assert (pages, json.loads(str(stored))) == ([1], list(photos))
+
+
+async def test_a_listing_page_that_cannot_be_read_does_not_hold_the_alert_back(
+    repo: Repo, settings: Settings
+) -> None:
+    query = await a_search(repo)
+    destination_id = await repo.add_destination(
+        kind="telegram", name="Me", config={"chat_id": "123", "style": "gallery"}
+    )
+    await managed.set_telegram_token(repo, "111111:" + "a" * 35)
+    await repo.record_new_items(query, [listing(1)], [destination_id])
+
+    async def refused(tld: str, item_id: int) -> ItemSnapshot:
+        raise BlockedError("vinted.fr refused the page")
+
+    dispatcher = Dispatcher(
+        repo=repo,
+        settings=settings,
+        stop=asyncio.Event(),
+        work_available=asyncio.Event(),
+        client=FakeEndpoint().client(),
+        item_snapshot=refused,
+    )
+
+    assert await dispatcher.drain() == 1
+
+
 async def _outbox_row(repo: Repo) -> Any:
     db = repo._db  # the test asserts on stored state on purpose
     row = await db.fetch_one("SELECT * FROM outbox LIMIT 1")
@@ -338,7 +420,7 @@ async def test_connecting_a_chat_drops_the_backlog(repo: Repo) -> None:
     await repo.record_new_items(query, [listing(i) for i in range(1, 40)], [destination_id])
     assert await repo.outbox_depth() == 39
 
-    assert await claim_pairing(repo, code, chat_id=4242, thread_id=None) == destination_id
+    assert await claim_pairing(repo, code, telegram_message(4242, "/start")) == destination_id
 
     assert await repo.outbox_depth() == 0
     destination = await repo.get_destination(destination_id)
@@ -359,8 +441,102 @@ async def test_asking_for_a_second_pairing_link_reuses_the_waiting_destination(
 
     assert second_id == first_id
     assert len(await repo.list_destinations()) == 1
-    assert await claim_pairing(repo, code, chat_id=7, thread_id=None) == first_id
+    assert await claim_pairing(repo, code, telegram_message(7, "/start")) == first_id
     assert await repo.destination_ids_for_query(query.id) == [first_id]
+
+
+async def _claimed(repo: Repo, name: str | None, message_args: dict[str, Any]) -> Any:
+    destination_id, code = await create_pairing(repo, name)
+    chat_id = message_args.pop("chat_id")
+    await claim_pairing(repo, code, telegram_message(chat_id, f"/start {code}", **message_args))
+    destination = await repo.get_destination(destination_id)
+    assert destination is not None
+    return destination
+
+
+async def test_a_place_left_unnamed_is_named_after_its_group(repo: Repo) -> None:
+    destination = await _claimed(
+        repo, None, {"chat_id": -100, "chat_type": "supergroup", "title": "Family group"}
+    )
+
+    assert (destination.name, destination.config["chat_title"]) == (
+        "Family group",
+        "Family group",
+    )
+
+
+async def test_a_private_chat_is_named_after_the_person(repo: Repo) -> None:
+    destination = await _claimed(repo, None, {"chat_id": 42, "first_name": "Stepan"})
+
+    assert (destination.name, destination.config["chat_type"]) == ("Stepan", "private")
+
+
+async def test_a_name_given_up_front_is_kept(repo: Repo) -> None:
+    destination = await _claimed(
+        repo, "Me", {"chat_id": -100, "chat_type": "group", "title": "Family group"}
+    )
+
+    assert destination.name == "Me"
+
+
+async def test_a_forum_topic_is_remembered_by_number_and_name(repo: Repo) -> None:
+    destination = await _claimed(
+        repo,
+        None,
+        {
+            "chat_id": -100,
+            "chat_type": "supergroup",
+            "title": "Resellers",
+            "thread_id": 7,
+            "topic": "Sneakers",
+        },
+    )
+
+    assert (destination.name, destination.config["thread_id"]) == ("Resellers, Sneakers", "7")
+
+
+async def test_what_was_chosen_while_waiting_for_the_chat_is_kept(repo: Repo) -> None:
+    """Claiming the code replaced the whole config, so tiers and style chosen before the
+    chat was connected were lost."""
+    destination_id, code = await create_pairing(repo, "Phone")
+    waiting = await repo.get_destination(destination_id)
+    assert waiting is not None
+    chosen = {"tiers": ["steal"], "style": "compact"}
+    await repo.update_destination_config(destination_id, {**waiting.config, **chosen})
+
+    await claim_pairing(repo, code, telegram_message(42, f"/start {code}"))
+
+    destination = await repo.get_destination(destination_id)
+    assert destination is not None
+    assert {k: destination.config.get(k) for k in chosen} == chosen
+    assert "pairing_code" not in destination.config
+
+
+UPGRADED = httpx.Response(
+    400,
+    json={
+        "ok": False,
+        "description": "Bad Request: group chat was upgraded to a supergroup chat",
+        "parameters": {"migrate_to_chat_id": -1009876},
+    },
+)
+
+
+async def test_a_group_that_became_a_supergroup_is_kept_at_its_new_id(
+    repo: Repo, settings: Settings
+) -> None:
+    query = await a_search(repo)
+    destination_id = await repo.add_destination(
+        kind="telegram", name="Family group", config={"chat_id": "-555", "chat_type": "group"}
+    )
+    await managed.set_telegram_token(repo, "111111:" + "a" * 35)
+    await repo.record_new_items(query, [listing(1)], [destination_id])
+
+    await make_dispatcher(repo, settings, FakeEndpoint(UPGRADED)).drain()
+
+    destination = await repo.get_destination(destination_id)
+    assert destination is not None
+    assert (destination.config["chat_id"], await repo.outbox_depth()) == ("-1009876", 0)
 
 
 class RecordingEndpoint(FakeEndpoint):
@@ -588,3 +764,180 @@ async def test_a_long_outage_keeps_only_the_newest_status_notices(repo: Repo) ->
     waiting = await repo.due_status_notices()
 
     assert [len(waiting), waiting[-1].message] == [STATUS_NOTICES_KEEP, "notice 14"]
+
+
+async def test_deliveries_are_counted_and_the_first_alert_noted(
+    repo: Repo, settings: Settings
+) -> None:
+    recorder.activate()
+    query = await a_search(repo)
+    destination_id = await repo.add_destination(
+        kind="webhook", name="test", config={"url": "https://example.test/hook"}
+    )
+    await repo.record_new_items(query, [listing(1), listing(2)], [destination_id])
+
+    await make_dispatcher(repo, settings, FakeEndpoint()).drain()
+
+    counters, timings = recorder.take_totals()
+    assert counters["sent_webhook"] == 2
+    assert timings["found_to_sent_s"]["count"] == 2
+    assert recorder.take_milestones() == {"first_alert": {"channel": "webhook"}}
+
+
+async def test_deal_badges_switched_off_leave_alerts_without_one(
+    repo: Repo, settings: Settings
+) -> None:
+    query = await a_search(repo)
+    destination_id = await repo.add_destination(
+        kind="webhook", name="test", config={"url": "https://example.test/hook"}
+    )
+    await repo.record_new_items(query, [listing(1)], [destination_id])
+    await repo.set_deal_badges(False)
+    dispatcher = make_dispatcher(repo, settings, FakeEndpoint())
+
+    claimed = await repo.claim_batch(destination_id, 10)
+    kept = await dispatcher._drop_unwanted(claimed, {}, Routing.from_config({}))
+
+    assert [n.show_deal for n in kept] == [False]
+
+
+async def test_a_sender_that_crashes_leaves_its_alerts_to_be_tried_again(
+    repo: Repo, settings: Settings
+) -> None:
+    """A sender raising used to leave its claimed rows "sending" until the next restart,
+    by which time they had expired unsent."""
+    query = await a_search(repo)
+    destination_id = await repo.add_destination(
+        kind="webhook", name="test", config={"url": "https://example.test/hook"}
+    )
+    await repo.record_new_items(query, [listing(1)], [destination_id])
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("a bug in a sender")
+        return httpx.Response(200, json={"ok": True})
+
+    dispatcher = Dispatcher(
+        repo=repo,
+        settings=settings,
+        stop=asyncio.Event(),
+        work_available=asyncio.Event(),
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    await dispatcher.drain()
+    assert (await _outbox_row(repo))["status"] == "pending"
+
+    await _make_everything_due(repo)
+    assert await dispatcher.drain() == 1
+
+
+async def test_an_alert_whose_lease_ran_out_is_claimed_again_without_a_restart(
+    repo: Repo, settings: Settings
+) -> None:
+    query = await a_search(repo)
+    destination_id = await repo.add_destination(
+        kind="webhook", name="test", config={"url": "https://example.test/hook"}
+    )
+    await repo.record_new_items(query, [listing(1)], [destination_id])
+    assert len(await repo.claim_batch(destination_id, 10, lease_seconds=-1)) == 1
+
+    assert await make_dispatcher(repo, settings, FakeEndpoint()).drain() == 1
+
+
+async def test_pruning_old_listings_keeps_one_an_alert_is_still_waiting_for(
+    repo: Repo, settings: Settings
+) -> None:
+    """A listing first stored a month ago can be a new search's find today; pruning it
+    left that alert unable to ever be sent."""
+    query = await a_search(repo)
+    destination_id = await repo.add_destination(
+        kind="webhook", name="test", config={"url": "https://example.test/hook"}
+    )
+    await repo.record_new_items(query, [listing(1)], [destination_id])
+    db = repo._db
+    await db.execute("UPDATE items SET first_seen_at = ?", (int(time.time()) - 40 * 86_400,))
+
+    await repo.prune_items(older_than_days=30)
+
+    assert await make_dispatcher(repo, settings, FakeEndpoint()).drain() == 1
+
+
+# --- A search's own thread ------------------------------------------------------------
+
+
+class ThreadEndpoint(FakeEndpoint):
+    """Answers like a Discord webhook and keeps each request's thread."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.threads: list[str | None] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.calls += 1
+        self.threads.append(request.url.params.get("thread_id"))
+        return httpx.Response(200, json={"id": str(self.calls)})
+
+
+async def a_named_search(repo: Repo, name: str) -> Query:
+    query_id = await repo.add_query(
+        name=name,
+        url=f"https://www.vinted.fr/catalog?search_text={name}",
+        tld="fr",
+        params={"search_text": name},
+        poll_interval_s=60,
+    )
+    query = await repo.get_query(query_id)
+    assert query is not None
+    return query
+
+
+async def test_each_search_posts_to_its_own_thread_of_one_webhook(
+    repo: Repo, settings: Settings
+) -> None:
+    """One webhook, the Apple search in the Apple thread and the Samsung search in the
+    Samsung thread, without a second place for the same webhook."""
+    webhook = await repo.add_destination(
+        kind="discord",
+        name="phones",
+        config={"url": "https://discord.com/api/webhooks/1/x", "thread_id": "900"},
+    )
+    apple, samsung, xiaomi = [await a_named_search(repo, n) for n in ("apple", "samsung", "xi")]
+    await repo.set_routes(apple.id, [webhook], {webhook: "111"})
+    await repo.set_routes(samsung.id, [webhook], {webhook: "222"})
+    await repo.set_routes(xiaomi.id, [webhook])
+    await repo.record_new_items(apple, [listing(1), listing(2)], [webhook])
+    await repo.record_new_items(samsung, [listing(3)], [webhook])
+    await repo.record_new_items(xiaomi, [listing(4)], [webhook])
+
+    endpoint = ThreadEndpoint()
+    dispatcher = make_dispatcher(repo, settings, endpoint)
+    while await dispatcher.drain():
+        pass
+
+    # Apple's two in one message, then Samsung's, then Xiaomi's in the place's own thread.
+    assert endpoint.threads == ["111", "222", "900"]
+    assert await repo.outbox_depth() == 0
+
+
+async def test_a_searchs_thread_survives_rerouting_and_copying(repo: Repo) -> None:
+    webhook = await repo.add_destination(
+        kind="discord", name="phones", config={"url": "https://discord.com/api/webhooks/1/x"}
+    )
+    other = await repo.add_destination(
+        kind="webhook", name="hook", config={"url": "https://example.test/hook"}
+    )
+    query = await a_named_search(repo, "apple")
+    await repo.set_routes(query.id, [webhook], {webhook: "111"})
+
+    await repo.set_routes(query.id, [webhook, other])
+    copy_id = await repo.duplicate_query(query.id)
+
+    assert await repo.route_threads(query.id) == {webhook: RouteThread("111")}
+    assert copy_id is not None
+    assert await repo.route_threads(copy_id) == {webhook: RouteThread("111")}
+
+    await repo.set_routes(query.id, [webhook], {webhook: None})
+    assert await repo.route_threads(query.id) == {}

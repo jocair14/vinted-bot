@@ -1,6 +1,6 @@
 [project]
 name = "vinted-bot"
-version = "2.3.0"
+version = "2.7.2"
 description = "Free, self-hosted Vinted bot and monitor: alerts for new Vinted listings on Discord, Telegram, ntfy or email, with a web dashboard. Free, no subscription."
 readme = "README.md"
 requires-python = ">=3.13"
@@ -42,13 +42,16 @@ dependencies = [
     "platformdirs>=4.3",
     # The dashboard is on by default, so its server is a core dependency, not an extra.
     # python-multipart is what lets FastAPI read the dashboard's form posts.
-    "fastapi>=0.115",
+    "fastapi>=0.165",
     "uvicorn[standard]>=0.34",
     "jinja2>=3.1",
     "python-multipart>=0.0.20",
     # Email, and the long tail of services (Slack, Pushover, Gotify, Matrix, Signal, Home
     # Assistant...) through one URL each. A core dependency so email works out of the box.
     "apprise>=2.1",
+    # The QR code `vinted-bot address` prints, for opening the dashboard on a phone from
+    # a Raspberry Pi or server with no screen. Pure Python, no dependencies.
+    "segno>=1.6",
 ]
 
 [project.optional-dependencies]
@@ -150,7 +153,11 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-q --strict-markers --strict-config"
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # FastAPI's own telemetry imports the module opentelemetry-api 1.46 renamed; ours is off.
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
+]
 
 [tool.coverage.run]
 source = ["src/vinted_bot"]

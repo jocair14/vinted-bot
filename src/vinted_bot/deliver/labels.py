@@ -34,7 +34,6 @@ class Labels:
     # "found" when all we know is when we saw it.
     listed: str
     found: str
-    buy: str
     message: str
     open: str
     dashboard: str
@@ -57,6 +56,8 @@ class Labels:
     new_matches: str
     new_seller: str
     margin: str
+    shipping: str
+    free_shipping: str
 
 
 _CATALOGUE: dict[str, Labels] = {
@@ -74,7 +75,6 @@ _CATALOGUE: dict[str, Labels] = {
         seller="Seller",
         listed="listed",
         found="found",
-        buy="Buy",
         message="Message seller",
         open="Open on Vinted",
         dashboard="Dashboard",
@@ -94,6 +94,8 @@ _CATALOGUE: dict[str, Labels] = {
         new_matches="{n} new matches",
         new_seller="new seller",
         margin="margin",
+        shipping="Shipping",
+        free_shipping="Free shipping",
     ),
     "fr": Labels(
         locale="fr",
@@ -109,7 +111,6 @@ _CATALOGUE: dict[str, Labels] = {
         seller="Vendeur",
         listed="publié",
         found="trouvé",
-        buy="Acheter",
         message="Contacter",
         open="Voir sur Vinted",
         dashboard="Tableau de bord",
@@ -129,6 +130,8 @@ _CATALOGUE: dict[str, Labels] = {
         new_matches="{n} nouvelles annonces",
         new_seller="nouveau vendeur",
         margin="marge",
+        shipping="Livraison",
+        free_shipping="Livraison gratuite",
     ),
     "de": Labels(
         locale="de",
@@ -144,7 +147,6 @@ _CATALOGUE: dict[str, Labels] = {
         seller="Verkäufer",
         listed="eingestellt",
         found="gefunden",
-        buy="Kaufen",
         message="Nachricht",
         open="Auf Vinted öffnen",
         dashboard="Dashboard",
@@ -164,6 +166,8 @@ _CATALOGUE: dict[str, Labels] = {
         new_matches="{n} neue Treffer",
         new_seller="neuer Verkäufer",
         margin="Marge",
+        shipping="Versand",
+        free_shipping="Kostenloser Versand",
     ),
     "nl": Labels(
         locale="nl",
@@ -179,7 +183,6 @@ _CATALOGUE: dict[str, Labels] = {
         seller="Verkoper",
         listed="geplaatst",
         found="gevonden",
-        buy="Kopen",
         message="Bericht sturen",
         open="Open op Vinted",
         dashboard="Dashboard",
@@ -199,6 +202,8 @@ _CATALOGUE: dict[str, Labels] = {
         new_matches="{n} nieuwe resultaten",
         new_seller="nieuwe verkoper",
         margin="marge",
+        shipping="Verzending",
+        free_shipping="Gratis verzending",
     ),
     "es": Labels(
         locale="es",
@@ -214,7 +219,6 @@ _CATALOGUE: dict[str, Labels] = {
         seller="Vendedor",
         listed="publicado",
         found="encontrado",
-        buy="Comprar",
         message="Mensaje",
         open="Ver en Vinted",
         dashboard="Panel",
@@ -234,6 +238,8 @@ _CATALOGUE: dict[str, Labels] = {
         new_matches="{n} nuevos resultados",
         new_seller="vendedor nuevo",
         margin="margen",
+        shipping="Envío",
+        free_shipping="Envío gratis",
     ),
     "it": Labels(
         locale="it",
@@ -249,7 +255,6 @@ _CATALOGUE: dict[str, Labels] = {
         seller="Venditore",
         listed="pubblicato",
         found="trovato",
-        buy="Acquista",
         message="Messaggio",
         open="Apri su Vinted",
         dashboard="Dashboard",
@@ -269,6 +274,8 @@ _CATALOGUE: dict[str, Labels] = {
         new_matches="{n} nuovi risultati",
         new_seller="nuovo venditore",
         margin="margine",
+        shipping="Spedizione",
+        free_shipping="Spedizione gratuita",
     ),
     "pl": Labels(
         locale="pl",
@@ -284,7 +291,6 @@ _CATALOGUE: dict[str, Labels] = {
         seller="Sprzedający",
         listed="dodano",
         found="znaleziono",
-        buy="Kup",
         message="Napisz",
         open="Otwórz w Vinted",
         dashboard="Panel",
@@ -304,6 +310,8 @@ _CATALOGUE: dict[str, Labels] = {
         new_matches="Nowe oferty: {n}",
         new_seller="nowy sprzedający",
         margin="marża",
+        shipping="Wysyłka",
+        free_shipping="Darmowa wysyłka",
     ),
     "lt": Labels(
         locale="lt",
@@ -319,7 +327,6 @@ _CATALOGUE: dict[str, Labels] = {
         seller="Pardavėjas",
         listed="įkelta",
         found="rasta",
-        buy="Pirkti",
         message="Rašyti",
         open="Atidaryti Vinted",
         dashboard="Skydelis",
@@ -339,6 +346,8 @@ _CATALOGUE: dict[str, Labels] = {
         new_matches="Nauji skelbimai: {n}",
         new_seller="naujas pardavėjas",
         margin="marža",
+        shipping="Siuntimas",
+        free_shipping="Nemokamas siuntimas",
     ),
     "cs": Labels(
         locale="cs",
@@ -354,7 +363,6 @@ _CATALOGUE: dict[str, Labels] = {
         seller="Prodejce",
         listed="přidáno",
         found="nalezeno",
-        buy="Koupit",
         message="Napsat",
         open="Otevřít na Vinted",
         dashboard="Přehled",
@@ -374,6 +382,8 @@ _CATALOGUE: dict[str, Labels] = {
         new_matches="Nové inzeráty: {n}",
         new_seller="nový prodejce",
         margin="marže",
+        shipping="Doprava",
+        free_shipping="Doprava zdarma",
     ),
 }
 

@@ -19,7 +19,9 @@ and every extra moving part is another thing that can be broken at three in the 
 
    watcher     re-reads watched listings and sellers on a slow shared budget
    watchdog    reads state across searches, spots a frozen catalog
-   heartbeat   writes a timestamp the health check reads, pings an uptime URL if set
+   heartbeat   while searches are being checked, writes a timestamp the health check
+               reads and pings an uptime URL if set
+   ai          optional: judges new finds of searches with a wish, after the alert
    web         the dashboard over the same database, on by default
    bot         optional Telegram commands for the paired chat
 ```
@@ -33,7 +35,9 @@ protocol so the HTTP client is a swappable detail: plain httpx by default, curl_
 browser TLS fingerprint if you turn it on, or a replay-from-disk transport for tests and
 offline development. `session.py` gets an anonymous session by loading the homepage the way
 a browser would, one site at a time, keeps each session's cookies to itself, stores it so a
-restart does not need a new handshake, and replaces it on a timer. `client.py` holds every
+restart does not need a new handshake, and replaces it on a timer. `traffic.py` is
+the one place that decides when a request may go: the speed limit on all of them, redirects
+included, with a head start for what an alert is waiting for, and the rest after a refusal. `client.py` holds every
 call: the search, a member's public profile (country, rating), a member's wardrobe, a
 listing's public page (read by `item_page.py`, because the JSON item endpoints refuse
 anything that is not a real browser), and the reachability check behind the dashboard's
@@ -45,7 +49,7 @@ search saved before the rename still works and the next rename is one table.
 page's HTML and is cached for a week; filter options and brand search come live from
 `svc-filters`. `canary.py` is the weekly live check that CI runs.
 
-**`engine/`** decides what to do with the results. `dedup.py` works out what is genuinely
+**`engine/`** decides what to do with the results. `dedup.py` works out what is really
 new, `filters.py` applies your rules and says why it skipped anything, `poller.py` runs the
 loop for one search and maps failures to actions, `quiet.py` knows when a search should not
 wake anyone, `watcher.py` runs item and seller watches, `watchdog.py` compares searches
@@ -58,13 +62,27 @@ arrives.
 **`deliver/`** gets notifications out. `render.py` decides once how a listing reads (total
 price first, the deal badge, stars, absolute links) in the language of the listing's site,
 from the small table in `labels.py`, and each channel module only lays the result out.
+`discord.py` posts through the place's webhook; a search's own channel that the webhook can't
+reach goes through the bot in `discord_bot.py`, and one that nothing reaches falls back to
+the main channel.
 `dispatcher.py` runs one worker per destination, claiming work from the outbox in order
 through a token bucket in `ratelimit.py`. `preview.py` sends a made-up listing through a
 destination's real sender for the dashboard's test button, or returns what would be sent
 without sending it.
 
+**`ai/`** is the optional AI verdict, off until someone connects a model in Settings.
+`config.py` holds the presets, `providers.py` speaks to an OpenAI-compatible API, the Codex
+CLI or a command of the user's, `prompts.py` writes the listing out for the model,
+`judge.py` turns its answer into a `Verdict` (the code has the last word: an unmet wish is
+a no, and a match at a bait price or with a high scam risk becomes a maybe), and `service.py` adds the daily budget and the concurrency limit.
+`hub.py` keeps the connection in the database. `engine/ai.py` runs the work: the poller
+writes the alert first and queues the find, and the verdict comes back through
+`Repo.ai_record`, which caches it per listing, wish and model, releases or drops an alert
+held by "Only alert on a match", and queues an `ai_update` outbox row per Telegram or
+Discord alert already sent, which the dispatcher turns into an edit of that message.
+
 **`botctl/`** is the Telegram bot: pairing a chat through a one-time link, then `/list`,
-`/pause`, `/resume`, `/add`, `/remove` and `/status` from that chat. Only paired chats get an
+`/pause`, `/resume`, `/add`, `/remove`, `/status` and `/dashboard` from that chat. Only paired chats get an
 answer.
 
 **`web/`** is the dashboard: FastAPI with server-rendered templates, a little JavaScript for
@@ -77,6 +95,19 @@ repository as everything else, so a search added there is picked up by the super
 transaction with foreign keys checked before it commits, so a failed upgrade leaves the
 database at the last version that fully applied. `export.py` writes found listings as CSV or
 JSON for both `vinted-bot export` and the dashboard's download button.
+
+**Getting back to it.** `instance.py` keeps one running copy per database: `run` holds
+an operating-system lock next to the database and writes where it listens, so a second copy
+refuses to start and the commands can find the first. A note in the same folder means
+"stopped on purpose": the running app notices it within a second and exits cleanly, and the
+installers' services start it again after a crash or an update (exit 75) but never after a
+clean exit, so Stop sticks across restarts. `control.py` opens, starts and stops it through
+whichever service the installer set up (launchd, systemd, the Windows launcher), or in the
+background without one. `shortcuts.py` makes the icon that runs `vinted-bot open`
+(an app in ~/Applications, Start menu and desktop shortcuts, an apps-menu entry); the app
+makes it itself the first time it runs under a service, so copies that updated themselves
+get one too. `network.py` works out the addresses a phone can use, for the dashboard,
+alerts' Dashboard button, Telegram's `/dashboard` and `vinted-bot address`.
 
 Process settings (where the database lives, intervals, ports, logging) come from the
 environment through `config.py`. Everything a person owns lives in the database:
@@ -127,8 +158,11 @@ searches matched it.
 
 This is also where rate limits are respected. One worker per destination, sending one thing
 at a time, in the order things were found. It is slower than firing everything at once, which
-is the point: platforms remember who floods them. Quiet hours work here too: a held alert is
-queued with a time before which it may not be claimed.
+is the point: platforms remember who floods them. An alert gets a few tries before it is
+given up on, and only a real failure uses one: being asked to wait (a 429), or waiting
+behind one that failed, does not, so a busy setup that keeps meeting Telegram's limits loses
+nothing to them. Alerts that wait too long expire instead. Quiet hours work here too: a held
+alert is queued with a time before which it may not be claimed.
 
 ## Deciding what is new
 
@@ -179,6 +213,25 @@ price drops, or the listing is reserved, sold or removed. A seller watch reads a
 wardrobe about every quarter of an hour and announces new uploads. Both share one small
 budget of a few requests a minute across all watches, so they never become a second source
 of blocks. Their alerts go through the same outbox as everything else.
+
+## Usage statistics
+
+`telemetry/` records what [telemetry.md](telemetry.md) lists and sends it to PostHog
+through `ingest.jaspnerd.dev`. Code anywhere calls `telemetry.count`, `sample`, `event` or
+`milestone`; these do nothing until `service.Telemetry` switches recording on, so they cost
+nothing in tests and for people who turned it off. Errors arrive two ways: the log
+processor reports anything logged with `log.exception` or at error level, and the event
+loop's handler reports exceptions nothing awaited.
+
+Rules for adding to it:
+
+- **Names and values come from the code, never from the user.** A route's template, a
+  channel's kind, a filter's name: yes. A search term, a URL, an id, free text: no. Add
+  counts rather than contents.
+- **Error text goes through `scrub.scrub`.** Add a pattern there before reporting a new
+  kind of message that could quote something private.
+- **Never change how the install id is made.** It keeps an install's history together.
+- **Update telemetry.md in the same change** when something new is sent.
 
 ## Testing
 

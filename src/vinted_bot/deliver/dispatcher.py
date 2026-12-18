@@ -22,16 +22,22 @@ from typing import Any
 
 import httpx
 
-from vinted_bot import managed
+from vinted_bot import managed, telemetry
 from vinted_bot.config import Settings
 from vinted_bot.db.repo import Destination, PendingNotification, Repo, StatusNotice
 from vinted_bot.deals import DEAL_PCT, STEAL_PCT, TIERS, Tier, deal_percent, tier_for
 from vinted_bot.deliver.apprise import AppriseSender
-from vinted_bot.deliver.base import Sender, SenderConfigError, parse_tiers
+from vinted_bot.deliver.base import Editor, Sender, SenderConfigError, SendResult, parse_tiers
 from vinted_bot.deliver.discord import DiscordSender
+from vinted_bot.deliver.enrich import Enrich, Enricher, ItemSnapshotReader, SellerReader
 from vinted_bot.deliver.ntfy import NtfySender
 from vinted_bot.deliver.ratelimit import Gate, TokenBucket
-from vinted_bot.deliver.telegram import TelegramSender
+from vinted_bot.deliver.telegram import (
+    ChatMoved,
+    TelegramOptions,
+    TelegramSender,
+    chat_bucket,
+)
 from vinted_bot.deliver.webhook import WebhookSender
 from vinted_bot.log import get_logger
 
@@ -154,40 +160,84 @@ def deliver_silently(notification: PendingNotification, routing: Routing) -> boo
     )
 
 
+async def move_telegram_chat(repo: Repo, old: str, new: str) -> None:
+    """Point every destination in Telegram chat `old` at `new`, the supergroup it became."""
+    for destination in await repo.list_destinations():
+        if destination.kind == "telegram" and destination.config.get("chat_id") == old:
+            config = {**destination.config, "chat_id": new, "chat_type": "supergroup"}
+            await repo.update_destination_config(destination.id, config)
+            log.info("telegram.destination_moved", destination_id=destination.id, chat_id=new)
+
+
+@dataclass
+class TelegramBuckets:
+    """Telegram's limits, shared the way Telegram counts them.
+
+    Per chat, not per place: two forum topics of one group are one chat to Telegram, and
+    a bucket each let them send twice what the group allows. And across the whole bot,
+    charged per request: a digest of eight listings is one message.
+    """
+
+    bot: TokenBucket = dataclasses.field(
+        default_factory=lambda: TokenBucket(TELEGRAM_GLOBAL_PER_S, capacity=TELEGRAM_GLOBAL_PER_S)
+    )
+    chats: dict[str, TokenBucket] = dataclasses.field(default_factory=dict)
+
+    def for_chat(self, config: dict[str, Any]) -> TokenBucket:
+        chat_id = str(config.get("chat_id") or "")
+        if chat_id not in self.chats:
+            self.chats[chat_id] = chat_bucket(TelegramOptions.from_config(config).is_group)
+        return self.chats[chat_id]
+
+
 def build_sender(
     destination: Destination,
-    settings: Settings,
     client: httpx.AsyncClient,
     *,
-    telegram_token: str | None,
+    bot_token: str | None,
+    dashboard_url: str | None,
+    on_chat_moved: ChatMoved | None = None,
+    enrich: Enrich | None = None,
+    telegram_buckets: TelegramBuckets | None = None,
 ) -> Sender:
     """The sender for a destination, or SenderConfigError saying what is missing.
 
-    `telegram_token` is the bot's token as it is now (managed.telegram_token): it can be
-    set or changed from the dashboard while the app runs, so it is not read from settings.
+    `bot_token` is the one for this kind of place as it is now (managed.bot_token): it can
+    be set or changed from the dashboard while the app runs, so it is not read from settings.
     """
     config: dict[str, Any] = destination.config
     match destination.kind:
         case "discord":
-            return DiscordSender(config, dashboard_url=settings.dashboard_url, client=client)
+            return DiscordSender(
+                config,
+                dashboard_url=dashboard_url,
+                client=client,
+                enrich=enrich,
+                bot_token=bot_token,
+            )
         case "telegram":
-            if telegram_token is None:
+            if bot_token is None:
                 raise SenderConfigError(
                     "a Telegram destination exists but no bot token is set; add it on the "
                     "Alerts page"
                 )
+            buckets = telegram_buckets or TelegramBuckets()
             return TelegramSender(
                 config,
-                bot_token=telegram_token,
-                dashboard_url=settings.dashboard_url,
+                bot_token=bot_token,
+                dashboard_url=dashboard_url,
                 client=client,
+                bucket=buckets.for_chat(config),
+                bot_bucket=buckets.bot,
+                on_chat_moved=on_chat_moved,
+                enrich=enrich,
             )
         case "webhook":
             return WebhookSender(config, client=client)
         case "ntfy":
-            return NtfySender(config, client=client)
+            return NtfySender(config, client=client, enrich=enrich)
         case "apprise":
-            return AppriseSender(config, dashboard_url=settings.dashboard_url)
+            return AppriseSender(config, dashboard_url=dashboard_url, enrich=enrich)
         case unknown:
             raise SenderConfigError(f"unknown destination type {unknown!r}")
 
@@ -203,8 +253,11 @@ class Dispatcher:
         stop: asyncio.Event,
         work_available: asyncio.Event,
         client: httpx.AsyncClient | None = None,
+        item_snapshot: ItemSnapshotReader | None = None,
+        seller: SellerReader | None = None,
     ) -> None:
         self._repo = repo
+        self._enrich = Enricher(repo, item_snapshot, seller)
         self._settings = settings
         self._stop = stop
         self._work = work_available
@@ -213,7 +266,7 @@ class Dispatcher:
         self._senders: dict[int, Sender] = {}
         self._signatures: dict[int, str] = {}
         self._discord_gate = Gate()
-        self._telegram_budget = TokenBucket(TELEGRAM_GLOBAL_PER_S, capacity=TELEGRAM_GLOBAL_PER_S)
+        self._telegram = TelegramBuckets()
 
     async def run(self, idle_interval_s: float = 2.0) -> None:
         """Deliver whatever is queued, then wait to be told there is more."""
@@ -240,6 +293,7 @@ class Dispatcher:
         expired = await self._repo.expire_stale_notifications(self._settings.outbox_expiry_minutes)
         if expired:
             log.info("outbox.expired", count=expired, reason="older than the delivery window")
+            telemetry.count("alerts_expired", expired)
         await self._send_status_notices()
 
         destination_ids = await self._repo.destinations_with_work()
@@ -291,28 +345,37 @@ class Dispatcher:
             return 0
 
         claimed = await self._repo.claim_batch(destination_id, sender.max_batch)
-        batch = await self._drop_unwanted(claimed, destination.config, routing)
+        await self._send_edits(sender, [n for n in claimed if n.kind == "ai_update"])
+        alerts = [n for n in claimed if n.kind != "ai_update"]
+        batch = await self._drop_unwanted(alerts, destination.config, routing)
         if not batch:
             return 0
 
-        if sender.kind == "telegram":
-            # One bot token serves every Telegram destination, so the shared budget is
-            # spent here rather than inside the sender.
-            await self._telegram_budget.acquire(len(batch))
-
-        result = await sender.send(batch)
+        try:
+            result = await sender.send(batch)
+        except Exception as exc:
+            # A sender that raises instead of answering (an Apprise plugin, a bug) has still
+            # claimed the batch. Left as it was, the rows stayed "sending" until the next
+            # restart and expired unsent; this counts as a failed try instead.
+            log.exception("dispatcher.sender_crashed", destination_id=destination_id)
+            result = SendResult.transient(
+                [n.outbox_id for n in batch], f"{type(exc).__name__}: {exc}"
+            )
 
         if result.pause_all_for_s:
             self._discord_gate.close_for(result.pause_all_for_s)
             log.warning("discord.global_pause", seconds=round(result.pause_all_for_s, 1))
 
-        await self._repo.mark_sent(result.delivered)
+        await self._repo.mark_sent(result.delivered, result.refs)
         if result.delivered:
+            await self._note_thread(destination, batch[0], result.thread_problem)
             await self._repo.reset_destination_failures(destination_id)
+            _count_delivered(sender.kind, batch, set(result.delivered))
 
         handled = set(result.delivered)
 
         if result.pause_until is not None:
+            telemetry.count(f"paused_{sender.kind}")
             reason = result.error or "the server asked for a break"
             await self._repo.pause_destination(
                 destination_id, until=result.pause_until, reason=reason
@@ -327,6 +390,7 @@ class Dispatcher:
             return len(result.delivered)
 
         if result.permanent_error:
+            telemetry.count(f"disabled_{sender.kind}")
             await self._repo.deactivate_destination(destination_id, result.permanent_error)
             await self._drop_sender(destination_id)
             log.warning(
@@ -337,6 +401,73 @@ class Dispatcher:
             )
             return len(result.delivered)
 
+        await self._requeue(destination_id, sender.kind, batch, result, handled)
+        return len(result.delivered)
+
+    async def _note_thread(
+        self, destination: Destination, alert: PendingNotification, problem: str | None
+    ) -> None:
+        """Say once, where the alerts now arrive, that the thread picked for them is closed.
+        It is tried again with every alert, so this also notices when it works."""
+        known = (
+            alert.thread_problem if alert.thread_id else destination.config.get("thread_problem")
+        )
+        if problem == known:
+            return
+        await self._repo.note_thread_problem(destination.id, alert.thread_id, problem)
+        if problem:
+            whose = f"Alerts for {alert.query_name}" if alert.thread_id else "Alerts"
+            notice = (
+                f"{whose} come here for now, because the channel or thread picked for them "
+                f"didn't work. {problem}"
+            )
+            await self._repo.queue_status_notice(notice, only=destination.id)
+
+    async def _send_edits(self, sender: Sender, edits: list[PendingNotification]) -> None:
+        """Redraw sent alerts with the AI's verdict that arrived after them.
+
+        An edit is a nicety on an alert that already arrived: one that cannot be made (a
+        digest, a platform without edits) is set aside, one that fails is tried a few
+        times, and neither counts against the destination.
+        """
+        for edit in edits:
+            if edit.reply_ref is None or not isinstance(sender, Editor):
+                await self._repo.mark_cancelled([edit.outbox_id], "the alert cannot be edited")
+                continue
+            try:
+                result = await sender.edit(edit)
+            except Exception as exc:
+                # Same reason as for alerts in _serve: a sender raising must not strand it.
+                log.exception("dispatcher.sender_crashed", destination_id=edit.destination_id)
+                result = SendResult.transient([edit.outbox_id], f"{type(exc).__name__}: {exc}")
+            if result.delivered:
+                await self._repo.mark_sent(result.delivered)
+                telemetry.count("ai_edits_sent")
+            elif (result.retry or result.held) and edit.attempts + 1 < MAX_ATTEMPTS:
+                delay = min(result.retry_after_s or 1.0, MAX_RETRY_DELAY_S)
+                await self._repo.mark_retry(
+                    [edit.outbox_id], delay_s=delay, error=result.error or "edit failed"
+                )
+            else:
+                log.info("alert.edit_failed", outbox_id=edit.outbox_id, error=result.error)
+                await self._repo.mark_failed([edit.outbox_id], result.error or "edit failed")
+
+    async def _requeue(
+        self,
+        destination_id: int,
+        kind: str,
+        batch: list[PendingNotification],
+        result: SendResult,
+        handled: set[int],
+    ) -> None:
+        """Put back what is worth another go, and settle the rest of the batch."""
+        delay = min(result.retry_after_s or 1.0, MAX_RETRY_DELAY_S)
+        if held := [outbox_id for outbox_id in result.held if outbox_id not in handled]:
+            await self._repo.mark_retry(
+                held, delay_s=delay, error=result.error or "waiting its turn", attempted=False
+            )
+            handled.update(held)
+
         if result.retry:
             await self._repo.note_destination_failure(destination_id)
             retry_ids = [outbox_id for outbox_id in result.retry if outbox_id not in handled]
@@ -344,16 +475,16 @@ class Dispatcher:
             give_up = [outbox_id for outbox_id in retry_ids if outbox_id in over_budget]
             keep = [outbox_id for outbox_id in retry_ids if outbox_id not in over_budget]
 
-            delay = min(result.retry_after_s or 1.0, MAX_RETRY_DELAY_S)
             await self._repo.mark_retry(keep, delay_s=delay, error=result.error or "send failed")
             await self._repo.mark_failed(give_up, result.error or "gave up after repeated failures")
             handled.update(retry_ids)
+            telemetry.count(f"retried_{kind}", len(keep))
+            telemetry.count(f"failed_{kind}", len(give_up))
 
         # Anything the sender neither delivered nor asked to retry was rejected outright.
         abandoned = [n.outbox_id for n in batch if n.outbox_id not in handled]
         await self._repo.mark_failed(abandoned, result.error or "the destination rejected it")
-
-        return len(result.delivered)
+        telemetry.count(f"rejected_{kind}", len(abandoned))
 
     async def notify_status(self, message: str) -> None:
         """Queue an operational notice for whichever destinations asked for them.
@@ -423,32 +554,47 @@ class Dispatcher:
         # Keyed on the settings too: pairing a Telegram chat rewrites them, and a sender
         # built from the old ones would keep sending nowhere. And on the bot's token,
         # which the dashboard can replace while this runs.
-        token = None
-        if destination.kind == "telegram":
-            token = await managed.telegram_token(self._settings, self._repo)
-        signature = json.dumps([destination.config, token], sort_keys=True)
+        token = await managed.bot_token(self._settings, self._repo, destination.kind)
+        # And on the dashboard's address, which the phone access switch changes.
+        dashboard = await managed.dashboard_url(self._settings, self._repo)
+        signature = json.dumps([destination.config, token, dashboard], sort_keys=True)
         cached = self._senders.get(destination.id)
         if cached is not None and self._signatures.get(destination.id) == signature:
             return cached
         if cached is not None:
             await self._drop_sender(destination.id)
 
-        sender = build_sender(destination, self._settings, self._client, telegram_token=token)
+        sender = build_sender(
+            destination,
+            self._client,
+            bot_token=token,
+            dashboard_url=dashboard,
+            on_chat_moved=self._chat_moved,
+            enrich=self._enrich,
+            telegram_buckets=self._telegram,
+        )
         self._senders[destination.id] = sender
         self._signatures[destination.id] = signature
         return sender
+
+    async def _chat_moved(self, old: str, new: str) -> None:
+        await move_telegram_chat(self._repo, old, new)
 
     async def _drop_unwanted(
         self, batch: list[PendingNotification], config: dict[str, Any], routing: Routing
     ) -> list[PendingNotification]:
         """Set aside what this destination asked not to get, with the reason recorded,
-        and mark what it wants to hear about quietly."""
+        and mark what it wants to hear about quietly, and without a deal badge when the
+        dashboard's switch says so (choosing by bargain level still uses the price)."""
+        prefs = await self._repo.app_settings(default_timezone=self._settings.timezone)
         wanted = []
         for notification in batch:
             reason = skip_reason(notification, config)
             if reason is None:
                 if deliver_silently(notification, routing):
                     notification = dataclasses.replace(notification, silent=True)  # noqa: PLW2901
+                if not prefs.deal_badges:
+                    notification = dataclasses.replace(notification, show_deal=False)  # noqa: PLW2901
                 wanted.append(notification)
             else:
                 # The destination's own choice, not a delivery error: cancelled, so it
@@ -468,3 +614,19 @@ class Dispatcher:
             await self._drop_sender(destination_id)
         if self._owns_client:
             await self._client.aclose()
+
+
+def _count_delivered(kind: str, batch: list[PendingNotification], delivered: set[int]) -> None:
+    """Usage statistics: how many alerts each channel delivered, and how late."""
+    now = time.time()
+    sent = [n for n in batch if n.outbox_id in delivered]
+    telemetry.count(f"sent_{kind}", len(sent))
+    for notification in sent:
+        if notification.kind != "listing":
+            continue
+        if notification.detected_at:
+            telemetry.sample("found_to_sent_s", now - notification.detected_at)
+        if notification.item.photo_ts:
+            telemetry.sample("posted_to_sent_s", now - notification.item.photo_ts)
+    if sent:
+        telemetry.milestone("first_alert", channel=kind)

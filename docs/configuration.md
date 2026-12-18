@@ -12,10 +12,12 @@ environment is for servers and Docker setups that want a value fixed in place.
 | Dashboard password | Settings, Password | `WEB_AUTH_TOKEN` |
 | Who can open the dashboard | Settings, "Allow my phone and other devices" | `WEB_HOST` |
 | Time zone, theme, update checks, health check link | Settings | `TIMEZONE` (the dashboard's choice wins over it) |
+| The AI verdict: which model, its key, the daily spending limit and the verdict's language | Settings, AI verdict ([docs/ai.md](ai.md)) | none |
+| A search's wish for the AI, what the AI does with it, and whether it sees the photos | The search's editor, AI verdict | none |
 
 **The environment wins when it says something.** If one of the three overridable variables
 is set, in the environment or in the `.env` file, the app uses it and the dashboard shows it
-as set by the environment, with no control to change it. A dashboard switch that quietly
+as set by the environment, with no control to change it. A dashboard switch that silently
 overrode a compose file or a service unit would come back wrong at the next deploy.
 
 **Everything else is environment only**: where the database is, how often to check, how to
@@ -76,15 +78,16 @@ posted, but listing ids are handed out in upload order across the whole site. Ev
 remembers the newest id it saw and when, so any lower id was provably online by then. That
 is enough to skip, say, a month-old listing whose price was just cut into a search's range.
 It cannot date a listing newer than anything the app has seen, which is why a gap in
-checking is caught up quietly rather than guessed at: anything uploaded while the app was
+checking is caught up without alerts rather than guessed at: anything uploaded while the app was
 not looking is recorded, not announced.
 
 How fast that is, measured in November 2026: Vinted's search shows a new upload 15 to 30
 seconds after the seller posts it. It also answers each search from a cache it refreshes
 every two minutes, shared by everyone asking that search, so reloading a search shows
-listings up to two minutes late. The app adds trailing spaces to the search's words, a
-different number on each check: that changes nothing about the results but is enough for
-the cache to treat it as a new search, so every check sees listings as Vinted indexes them.
+listings up to two minutes late. The app lowers the search's lowest price by less than a
+cent, a different amount on each check: that changes nothing about the results (a listing
+at exactly your lowest price still matches) but is enough for the cache to treat it as a new
+search, so every check sees listings as Vinted indexes them.
 With the default 5 seconds between checks, an alert goes out within a few seconds of a
 listing reaching Vinted's search. Checking every second shaves about two seconds off that.
 Vinted's search no longer says when a listing went up, so notifications show when the app
@@ -94,7 +97,7 @@ found it, labelled "found" rather than "listed".
 
 | Variable | Default | What it does |
 |---|---|---|
-| `MAX_SEARCHES_PER_S` | `8` | At most this many searches leave this computer per second, all searches together. Any more wait their turn for a fraction of a second, rather than all firing at once. Vinted answered 12 a second from one address without complaint and started refusing at 20. |
+| `MAX_SEARCHES_PER_S` | `8` | At most this many requests to Vinted leave this computer per second. Despite the name it covers everything: searches, seller profiles, listing pages, new sessions, the search editor's lookups, and every redirect. Any more wait their turn. What an alert is waiting for gets a head start of a few seconds on searches, so a low limit mostly makes checks less frequent; with seller filters, alerts can still arrive later, because each new listing's seller takes one request. Vinted answered 12 searches a second from one address without complaint and started refusing at 20. |
 | `SESSION_ROTATE_MINUTES` | `60` | Start a fresh anonymous session after this long. Blocks track session age more than request rate. |
 | `HTTP_IMPERSONATE` | `false` | Make requests present a real browser's TLS fingerprint. Needs the `impersonate` extra. Only worth turning on if you are being blocked while the same search loads fine in a browser. |
 | `PROXY_FILE` | unset | Path to a text file of proxy URLs, one per line (blank lines and `#` comments ignored). Used in turn; one that gets refused sits out for ten minutes. If all of them are sitting out, requests go direct rather than not at all. Rarely needed. |
@@ -103,8 +106,8 @@ found it, labelled "found" rather than "listed".
 
 | Variable | Default | What it does |
 |---|---|---|
-| `WATCHDOG_STALE_CYCLES` | `10` | Checks with no new listing before a search is treated as stuck — but only if other searches on the same site are still finding things. |
-| `WATCHDOG_ACTION` | `rotate` | `warn` logs it; `rotate` also starts a fresh session. |
+| `WATCHDOG_STALE_CYCLES` | `10` | Checks with no new listing before a search is treated as stuck, but only if other searches on the same site are still finding things. |
+| `WATCHDOG_ACTION` | `warn` | `warn` logs it; `rotate` also starts a fresh session. |
 | `OUTBOX_EXPIRY_MINUTES` | `60` | Discard notifications that could not be delivered within this window. |
 
 The watchdog also watches whole sites. When every search on a Vinted site has failed for 15
@@ -126,7 +129,7 @@ in between.
 | `WEB_AUTH_TOKEN` | unset | A dashboard password fixed by the environment. Normally the password is set in Settings, Password (stored as a salted scrypt fingerprint, never the password itself), and turning on phone access asks for one. Set here, it wins over that one and Settings cannot change it. Generate with `openssl rand -hex 32`. Either way: signing in gives that browser a random session (30 days) that signing out revokes; changing the password signs every browser out; after five wrong passwords from one address, sign-in waits 15 minutes. Forgot the dashboard's own password? `vinted-bot reset-password` prints a new one. |
 | `WEB_HOST` | `127.0.0.1` | Unset, the Settings switch "Allow my phone and other devices" decides: `127.0.0.1` (this computer only) or `0.0.0.0` (every device on your network; visitors from the internet are refused, see `WEB_ALLOW_PUBLIC`, and the switch refuses to turn on where the network hands out only public addresses). The switch takes effect at once: the web server listens again on the new address inside the running app, no restart. It needs a password, and the password cannot be removed while it is on. Set here, it wins over the switch; widen it only behind a reverse proxy you trust. |
 | `WEB_PORT` | `8000` | |
-| `WEB_PUBLIC_URL` | unset | The address the dashboard is reachable at from wherever you read your alerts — set it when the dashboard sits behind a reverse proxy or a tunnel. It becomes the Dashboard link in Discord, Telegram and Apprise alerts. Unset, the link would be `http://<WEB_HOST>:<WEB_PORT>` (`127.0.0.1` for a `0.0.0.0` bind), and an address that only works on the computer itself (`localhost`, `127.0.0.1`) is left out of alerts altogether, since it would do nothing on a phone. So with the defaults, and in Docker, alerts carry no Dashboard link until this is set. Its host name is also one the dashboard answers to (see `WEB_ALLOWED_HOSTS`). |
+| `WEB_PUBLIC_URL` | unset | The address the dashboard is reachable at from wherever you read your alerts. Set it when the dashboard sits behind a reverse proxy or a tunnel. It becomes the Dashboard link in Discord, Telegram and Apprise alerts. Unset, the link would be `http://<WEB_HOST>:<WEB_PORT>` (`127.0.0.1` for a `0.0.0.0` bind), and an address that only works on the computer itself (`localhost`, `127.0.0.1`) is left out of alerts altogether, since it would do nothing on a phone. So with the defaults, and in Docker, alerts carry no Dashboard link until this is set. Its host name is also one the dashboard answers to (see `WEB_ALLOWED_HOSTS`). |
 | `WEB_ALLOWED_HOSTS` | unset | Extra host names the dashboard answers to, comma-separated, such as `finds.example.org`. The dashboard always answers to `localhost`, `127.0.0.1`, `[::1]`, any IP address (so `http://192.168.1.20:8000` from a phone works), one-word names (`nas`, `umbrel`), the names routers and VPNs hand out (`.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `fritz.box` and its devices, Tailscale's `.ts.net`) and the host of `WEB_PUBLIC_URL`. Those names only resolve on your own network, so no outside website can take them over. Any other name gets a 400 page that names this setting. That is what stops another website from pointing its own name at your computer and using the dashboard through your browser (DNS rebinding), and it applies however the dashboard is bound, the Docker image's `0.0.0.0` included. Add the name your reverse proxy forwards, if it does not pass the original one on. A public name here (or in `WEB_PUBLIC_URL`) also counts as `WEB_ALLOW_PUBLIC=true`. |
 | `WEB_ALLOW_PUBLIC` | `false` | Whenever the dashboard listens beyond this computer (phone access on, or `WEB_HOST` set), it only serves requests from this computer and private networks: home and office ranges (`10.*`, `172.16-31.*`, `192.168.*`), self-assigned addresses, Tailscale (`100.64.0.0/10`) and their IPv6 counterparts. Anyone else gets a plain 403, even on a network that gives your computer a public address. Docker's port mapping passes requests on from its own private bridge address, so opening a container from your LAN works as before. Behind a reverse proxy the dashboard sees the proxy's address (or, from a proxy on the same machine, the visitor's address it passes on): a proxy that only serves your LAN or Tailscale needs nothing. One that serves the internet is the case for setting `WEB_PUBLIC_URL` to its public address, which you want anyway for the links in alerts, and that lets the internet in. Set this to `true` only when the dashboard is meant to be reachable from the internet some other way, such as a server with only a public address. |
 
@@ -147,10 +150,27 @@ in [Running it somewhere: Updating](self-hosting.md#updating).
 | `LOG_FORMAT` | `console` | `json` when something else is collecting the logs. |
 | `FETCH_MODE` | `live` | `mock` replays recorded responses from disk instead of calling Vinted. |
 | `MOCK_SCENARIO_DIR` | unset | Required when `FETCH_MODE=mock`. |
+| `TELEMETRY` | `true` | Usage statistics and error reports, as [telemetry.md](telemetry.md) describes. `false` turns them off. Set either way, it wins over the switch under Advanced in the dashboard's Settings. |
 
 ## Commands
 
 ```
+vinted-bot                          open the dashboard, starting vinted-bot first if it
+                                       isn't running (same as `vinted-bot open`; prints the
+                                       address instead over SSH or without a screen)
+vinted-bot open [--no-browser]      the same, spelled out
+vinted-bot start                    start it in the background, through the installers'
+                                       start-at-login entry when there is one
+vinted-bot stop                     stop it; it stays stopped, even at the next login,
+                                       until it is opened or started again
+vinted-bot restart                  stop, then start
+vinted-bot logs [-n N] [-f]         the end of the log the installers' copy writes
+vinted-bot address [--allow-network]
+                                       where to open the dashboard, with a QR code for a
+                                       phone; --allow-network lets devices on your network
+                                       in (setting a password if there is none)
+vinted-bot shortcuts [--remove]     make (or remove) the vinted-bot icon in Applications,
+                                       the Start menu or the apps menu
 vinted-bot run [--open]             start watching (what the container runs);
                                        --open also opens the dashboard in your browser
 vinted-bot check --url <url>        fetch one search once and print the result
@@ -173,6 +193,10 @@ vinted-bot migrate                  create or update the database, then exit
 vinted-bot heartbeat                exit 0 if the app is alive (the health check)
 ```
 
+Only one copy runs per database: `vinted-bot run` while another runs says where that one
+is and exits. In Docker, start, stop and restart the container instead (`docker compose
+up -d`, `stop`, `restart`); the commands above say so.
+
 `export` writes one row per listing a search matched and still keeps, newest first,
 leaving out sellers you blocked. The CSV starts with a UTF-8 byte order mark so Excel shows
 accents and currency signs properly. `seller_country` is filled in when a seller lookup knew
@@ -187,15 +211,16 @@ Options for `watch`:
 | `--every N` | Seconds between checks for this search. |
 | `--max-price N` | Skip anything above this **including buyer protection**. `12,50` works. In the currency of the search's own site; see below for searches on several sites. |
 | `--min-price N` | Skip anything below this total. |
-| `--exclude a,b,c` | Skip listings whose title or brand contains any of these words. Whole words, ignoring case and accents; end one with `*` to match any ending (`part*`). |
+| `--exclude a,b,c` | Skip listings whose title or brand contains any of these words. Whole words, ignoring case and accents; end one with `*` to match any ending (`part*`). Add a price to skip a word only above or below it: `pokemon > 15` skips Pokémon listings that cost more than 15 with buyer protection and keeps the cheaper ones. |
 | `--include a,b\|c` | The title or brand must contain every one of these. `b\|c` accepts either. Ignores case and accents, and matches the beginning of a word: `jean` matches `jeans` and `Jeans`. Put a word in double quotes (`'"jean"'` in a shell) to require exactly that word. A trailing `*` is no longer needed, and still accepted. |
 | `--regex PATTERN` | The title must match this regular expression (case-insensitive). Checked when you save it. |
 | `--min-rating N` | Skip sellers rated under N stars (0 to 5). |
 | `--min-reviews N` | Skip sellers with fewer than N reviews. |
 | `--skip-unrated` | Skip sellers with no reviews yet. |
+| `--skip-business` | Skip sellers Vinted marks as a business. |
 | `--countries FR,BE` | Only sellers in these countries. |
 | `--deal N` | Only alert when the total is at least N% under what this search usually finds. Everything is still recorded, which is how "usually" is learned; it needs 15 finds in two weeks before it alerts at all. |
-| `--max-age N` | Ignore listings the app can tell were already on Vinted N minutes ago, and catch up quietly after a gap longer than that (overrides `FRESHNESS_WINDOW_MIN` for this search; see above for how age is known). |
+| `--max-age N` | Ignore listings the app can tell were already on Vinted N minutes ago, and catch up without alerts after a gap longer than that (overrides `FRESHNESS_WINDOW_MIN` for this search; see above for how age is known). |
 | `--quiet 23:00-07:00` | Quiet hours, in `TIMEZONE`. Windows through midnight work. |
 | `--quiet-mode hold\|drop\|silent` | During quiet hours: hold alerts until the window ends (default), drop them (they still show in the dashboard), or send them without a sound. |
 | `--also-on de,be` | Run the same search on other country sites too. A listing seen on two sites is announced once. |
@@ -239,6 +264,13 @@ destinations, use **Duplicate** on that search and change the copy. Editing a se
 without changing what it fetches (its link, filters in the link, or sites) keeps what it has
 already seen and its typical price; only a real change to the search starts it afresh.
 
+**Words to skip.** A search's "Skip titles with these words" leaves out any listing whose
+title or brand has one of them. Add a price to skip a word only above or below it:
+`pokemon > 15` leaves out Pokémon listings that cost more than 15 with buyer protection and
+keeps the cheaper ones; `lot < 5` leaves out lots under 5. Words that should be skipped in
+every search, such as `replica`, go in Settings, under "Words left out of every search",
+and take the same price rules.
+
 ## Destinations
 
 Where to get each kind of target:
@@ -252,7 +284,8 @@ Where to get each kind of target:
 | `webhook` | Any URL you control: n8n, Home Assistant, a script. Payload below. |
 
 `--status` also sends status notices there: the watchdog's warnings, a whole site failing
-and recovering, and "updated itself". The first destination you create gets them on by
+and recovering, "a new version is out" (once per release, with how to install it) and
+"updated itself". The first destination you create gets them on by
 default, from the dashboard, setup, Telegram pairing or the command line. A notice that
 can't be delivered (no network, the service down) is tried again, in order, for up to a
 day.
@@ -264,16 +297,63 @@ matter. Watches follow the same rule: a watch can be sent to chosen destinations
 otherwise goes to every active one. When two searches match the same listing, each
 destination still hears about it once.
 
-What is stored per destination — the dashboard and `vinted-bot destination` fill these in
+**One Discord place, a channel per search.** A webhook can only post to its own channel and
+that channel's threads: that is Discord's rule. To give searches channels of their own, set
+up a Discord bot once, under Alerts, Discord bot. It takes about five minutes:
+
+1. Open [Discord's developer page](https://discord.com/developers/applications), pick New
+   Application and give it a name. Alerts in those channels show that name.
+2. Open Bot, pick Reset Token, copy the token and paste it on the Alerts page.
+3. Press "Add it to my server" and pick your server. The link asks for the permissions
+   alerts need and nothing else: view channels, send messages (also in threads) and embed
+   links. If your place pings a role or everyone, it asks for that too; when you set the
+   ping later, press the button again to add it.
+
+Then tick the place in a search's "Where alerts go" and paste a link to any channel, thread
+or forum post. "Send a test" next to it tries it before you save. A private channel needs
+the bot added in its own settings, under Permissions. The place keeps its webhook: searches
+without a channel of their own, status messages and the webhook's own threads still go
+through it, with the name and picture you set. The bot uses the name and picture it has on Discord. It only
+posts; it doesn't read messages.
+
+**When a channel stops working,** because it was deleted, or the bot lost access, its
+alerts go to the place's main channel instead, and a message there says once what is wrong.
+The Alerts page and the search show it too. The channel is tried again with every alert, so
+it picks up by itself once it works. Telegram topics do the same.
+
+**One webhook, a thread per search.** A search can post to its own Discord thread or
+Telegram topic of a place, so one webhook can feed an Apple thread, a Samsung thread and a
+Xiaomi thread. Tick the place in the search's "Where alerts go" and paste the thread's link
+(Copy Link in Discord or Telegram) or its number. A search without one posts to the place's
+own thread, or to the main channel. When two searches with different threads match the
+same listing, it goes to the thread of the search that found it first.
+
+**What alerts show.** Each place chooses the parts of its alerts on the Alerts page,
+under Options, What alerts show: the photo, the typical price and deal badge, size,
+condition, brand, the seller, the search name, the buttons and so on. Three parts are off
+until a place switches them on, because Vinted's search results don't include them and each
+costs a request to Vinted per alert: the shipping cost and the start of the description
+(read from the listing's page, once for every place that shows them) and the seller's
+country (read from the seller's profile, kept for a week). If Vinted doesn't answer within
+five seconds, the alert goes out without them.
+
+What is stored per destination. The dashboard and `vinted-bot destination` fill these in
 for you:
 
 | Kind | Fields |
 |---|---|
-| `discord` | `url` (destinations made by 1.x stored it as `webhook_url`, which still works), optionally `style` (`card`, `compact` or `classic`), `mention` (`<@&role id>` for a role, `<@user id>` for a person, `@everyone` or `@here`), `ping_tiers` (which tiers ping the mention; `[steal]` by default, so only steals ping), `silent` (never make a sound), `thread_id`, `username`, `avatar_url` |
-| `telegram` | `chat_id`, optionally `thread_id` for a forum topic (1.x's `message_thread_id` still works), `style` (`photo` or `gallery`), `silent` |
+| `discord` | `url` (destinations made by 1.x stored it as `webhook_url`, which still works), optionally `style` (`card`, `compact` or `classic`), `mention` (`<@&role id>` for a role, `<@user id>` for a person, `@everyone` or `@here`), `ping_tiers` (which tiers ping the mention; `[steal]` by default, so only steals ping), `silent` (never make a sound), `thread_id` (a thread, or with a bot any channel), `username`, `avatar_url` |
+| `telegram` | `chat_id`, optionally `thread_id` for a forum topic (1.x's `message_thread_id` still works), `style` (`photo`, or `gallery` for every photo, read from the listing's page), `silent` |
 | `ntfy` | `topic` (or a full topic `url`), optionally `server`, `token` and `priority` (1 to 5). While the server's daily limit is reached, the destination is paused and the Alerts page shows why. |
 | `webhook` | `url`, optionally `secret` (signs every request, see below) and `headers` |
 | `apprise` | `urls`: a list of [Apprise](https://github.com/caronc/apprise/wiki) addresses, for email, Slack, Pushover, Gotify, Matrix and the rest. The dashboard builds the email one from an address, a provider and an app password, or from a mail server you name. |
+
+Discord, Telegram, ntfy and Apprise places also take `show`, the parts of an alert that
+differ from the defaults, such as `{"typical": false, "description": true}`. The parts are
+`photo`, `typical`, `asking`, `margin`, `size`, `condition`, `brand`, `seller`,
+`favourites`, `found`, `search`, `ai`, `shipping`, `description`, `seller_country`,
+`message`, `dashboard`, `price_check`, `photo_search` and `actions`; the last five are
+buttons, and not every kind of place has every one.
 
 Every kind also takes `tiers`, the kinds of listing it wants (`steal`, `deal`, `normal`; all
 three by default), and `silent_tiers`, the ones to deliver without a sound. A listing a
@@ -326,8 +406,8 @@ listing a test sends. A status notice, for destinations that asked for them, is
       "seller": "someone",
       "seller_rating": 0.93,
       "links": {
-        "message_seller": "https://www.vinted.fr/items/9683334896/want_it/new",
-        "buy": "https://www.vinted.fr/transaction/buy/new?..."
+        "message_seller": "https://www.vinted.fr/inbox/want_it?receiver_id=12345678&item_id=9683334896",
+        "buy": "https://www.vinted.fr/items/9683334896"
       },
       "kind": "listing",
       "search_id": 3,
@@ -347,13 +427,16 @@ listing a test sends. A status notice, for destinations that asked for them, is
         "reviews": 128,
         "country": "FR"
       },
-      "silent": false
+      "silent": false,
+      "ai": null
     }
   ]
 }
 ```
 
-Version 2 keeps every version 1 field with the same name and meaning, and adds the rest:
+Version 2 keeps every version 1 field with the same name and meaning, and adds the rest.
+`links.buy` is the listing itself: Vinted only makes a checkout page once the buyer
+presses Buy now there, so no link can open checkout directly.
 
 | Field | Meaning |
 |---|---|
@@ -369,6 +452,7 @@ Version 2 keeps every version 1 field with the same name and meaning, and adds t
 | `favourites` | How many people favourited the listing. |
 | `seller_profile` | The seller's id, login, profile link, rating out of five, review count and country (an ISO code such as `FR`), as far as known: rating, reviews and country come from the seller lookup that country and rating filters do. |
 | `silent` | `true` when the alert should make no sound: quiet hours in `silent` mode, or a tier in the destination's `silent_tiers`. |
+| `ai` | The [AI verdict](ai.md), when the search has a wish and the verdict was ready before the alert left (always, unless the model was slow, with "Only alert on a match"); otherwise `null`. Its fields: `decision` (`alert`, `maybe` or `skip`), `summary`, `reasons`, `fair_price_low` and `fair_price_high` (whole units of `currency`, or `null`), `currency`, `price_label` (`bargain`, `good`, `fair`, `high` or `unknown`), `red_flags`, `ask_seller`, `language` and `model`. A verdict that arrives later is not sent again. |
 
 `price` is what the seller asks. `total_price` is what you pay. Filters and displays use the
 second one. `listed_at` is the photo time, which Vinted's search results no longer give, so

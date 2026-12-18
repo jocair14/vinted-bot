@@ -25,11 +25,11 @@ succeeded, and what went wrong if anything did. With Docker, put
 ```
 Running.
 
-nike air max [ok] — vinted.fr
+nike air max [ok] · vinted.fr
   last successful check: 34s ago
   newest listing seen:   112s ago
 
-carhartt jacket [failing] — vinted.co.uk
+carhartt jacket [failing] · vinted.co.uk
   last successful check: 1840s ago
   blocked 12 times, rate limited 0 times
   last error: vinted.co.uk refused the request with 403
@@ -106,14 +106,14 @@ resurfacing rather than new ones.
 ## "stale"
 
 The search has stopped seeing new listings while your other searches on the same site are
-still finding them. Vinted sometimes serves a catalog that has quietly stopped updating,
+still finding them. Vinted sometimes serves a catalog that has stopped updating without saying so,
 which looks like success from the outside.
 
 The app starts a fresh session on its own when it notices. If it stays stale for more than
 an hour, restart it: run the install command again if you used the installer, or
 `docker compose restart vinted-bot` with Docker.
 
-If it persists after that, the search may have genuinely dried up. Compare with the same URL
+If it persists after that, the search may have dried up. Compare with the same URL
 in a browser.
 
 ## "failing" with 403
@@ -136,7 +136,7 @@ with your logs. If it fails, your address is being challenged. Options, cheapest
    vinted.com, run the app at home or use a residential proxy.
 4. **Turn on TLS impersonation.** Set `VINTED_BOT_HTTP_IMPERSONATE=true`. This makes
    requests look like a real browser at the connection level rather than like Python. It
-   needs the `impersonate` extra installed, and it is not a magic fix — if your address is
+   needs the `impersonate` extra installed, and it is not a magic fix: if your address is
    blocked outright, it stays blocked.
 5. **Use a proxy.** `VINTED_BOT_PROXY_FILE` points at a text file with one proxy URL per
    line. Free proxy lists are already blocked; if you go this route, use residential proxies
@@ -145,7 +145,7 @@ with your logs. If it fails, your address is being challenged. Options, cheapest
 ## "failing" with 429
 
 You are checking too often for how Vinted feels about your address right now. The app already
-waits as long as Vinted asks it to. If it keeps happening, increase the interval — the
+waits as long as Vinted asks it to. If it keeps happening, increase the interval; the
 listings will still be there.
 
 ## "failing" with malformed
@@ -164,7 +164,7 @@ Check the destination:
 vinted-bot destinations
 ```
 
-A destination marked `disabled` was switched off because the other end said it was gone — a
+A destination marked `disabled` was switched off because the other end said it was gone: a
 deleted Discord webhook, a blocked Telegram bot, a wrong chat id. This is deliberate:
 repeatedly sending to a dead webhook is what gets your address rate-limited by Discord
 itself. Remove it and add the new one.
@@ -192,8 +192,9 @@ time zone instead.
 
 ## It says "Not running"
 
-The heartbeat is stale, meaning the process is not coming round its loop, or it is not
-running at all. The log says why; see [where the logs are](#where-the-logs-are). With Docker,
+The heartbeat is stale, meaning the process is not coming round its loop, no search has
+finished a check for a long while (the log then says `heartbeat.searches_stuck`), or it is
+not running at all. The log says why; see [where the logs are](#where-the-logs-are). With Docker,
 `docker compose ps` also shows whether the container keeps restarting.
 
 Also worth grepping the logs for `web.no_password`: that warning means the dashboard is
@@ -237,13 +238,21 @@ sign-in page on the internet.
 
 ## Telegram never connects
 
-The bot cannot message you first — that is a Telegram rule, not a limitation here. Run
-`vinted-bot pair-telegram --bot-username yourbot`, then tap the link it prints, in the chat
-or group you want alerts in. The app must be running for the link to work, and the link
-expires after thirty minutes.
+The bot cannot message you first. That is a Telegram rule, not a limitation here. In the
+dashboard, Alerts, Add a place, Telegram, tap **Connect my chat**, then pick where alerts go:
 
-For a group, add the bot to the group first. For a forum topic, tap the link inside that
-topic.
+- **A chat with your bot:** Open Telegram and press Start.
+- **A group:** Add to a group, and pick the group. Telegram adds the bot and sends the code.
+- **A topic in a group:** add the bot to the group, then send the code shown, which starts
+  with `/start@yourbot`, inside that topic.
+- **A channel:** Add to a channel makes the bot an admin there that can post. Then post the
+  code shown in the channel. The bot removes that post once it has connected.
+
+`vinted-bot pair-telegram --bot-username yourbot` prints the same links and code. The app
+must be running for them to work, and they expire after thirty minutes.
+
+In a group with other bots in it, send the code with the bot's name in it, as shown.
+Telegram only passes a bare `/start` to the bot that spoke last.
 
 ## The update button didn't work
 
@@ -310,7 +319,7 @@ folder's owner (`id` on the host prints yours) and start the container normally,
 
 | Installed with | Log |
 |---|---|
-| Installer, Windows | `%LOCALAPPDATA%\vinted-bot\vinted-bot.log` |
+| Installer, Windows | `%LOCALAPPDATA%\vinted-bot\vinted-bot.log` (and `vinted-bot-icon.log` next to it, when the icon couldn't start it) |
 | Installer, macOS | `~/Library/Application Support/vinted-bot/vinted-bot.log` |
 | Installer, Linux | `journalctl --user -u vinted-bot` (or `~/.local/share/vinted-bot/vinted-bot.log` if it isn't started at login) |
 | Docker | `docker compose logs --tail 200 vinted-bot` |

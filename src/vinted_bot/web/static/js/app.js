@@ -248,6 +248,48 @@
     location.reload();
   }));
 
+  /* ── AI settings: only the fields a provider needs, and the models already here ── */
+  const aiForm = $("form[data-ai-form]");
+  if (aiForm) {
+    const pick = $("select[name=preset]", aiForm);
+    const keyLink = $("[data-ai-key-link]", aiForm);
+    const showFields = () => {
+      const o = pick.selectedOptions[0];
+      const wanted = (o.dataset.fields || "").split(" ");
+      $$("[data-ai-for]", aiForm).forEach((f) => { f.hidden = !wanted.includes(f.dataset.aiFor); });
+      $("input[name=model]", aiForm).placeholder = o.dataset.model || "The program's own default";
+      $("input[name=base_url]", aiForm).placeholder = o.dataset.url || "https://…/v1";
+      keyLink.hidden = !o.dataset.keyUrl;
+      if (o.dataset.keyUrl) keyLink.href = o.dataset.keyUrl;
+    };
+    pick.addEventListener("change", showFields);
+    showFields();
+    let looked = false;
+    document.addEventListener("click", (e) => {
+      if (looked || !e.target.closest("[data-open=ai-connect]")) return;
+      looked = true;
+      fetch("/settings/ai/local", { headers: { Accept: "application/json" }, credentials: "same-origin" })
+        .then((res) => res.json())
+        .then((found) => {
+          const list = $("#ac-models"), note = $("[data-ai-local]", aiForm), seen = [];
+          found.runtimes.filter((r) => r.running).forEach((r) => {
+            seen.push(r.preset_id === "ollama" ? "Ollama" : "LM Studio");
+            r.models.forEach((m) => { const opt = document.createElement("option"); opt.value = m; list.appendChild(opt); });
+          });
+          if (found.codex && found.codex.installed) seen.push(found.codex.logged_in ? "the Codex CLI (signed in)" : "the Codex CLI (not signed in)");
+          if (seen.length) note.textContent = `Found on this computer: ${seen.join(", ")}. Leave the model empty for the one shown.`;
+        })
+        .catch(() => { /* nothing found is fine */ });
+    });
+  }
+  $$("form[data-ai-test]").forEach((f) => f.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("button", f); btn.disabled = true;
+    const r = await post(f.getAttribute("action"), new FormData(f)).catch(() => ({ ok: false, error: "Couldn't reach vinted-bot. Is it still running?" }));
+    btn.disabled = false;
+    toast(r.ok ? r.message : (r.error || "That didn't work."), { ok: r.ok, bad: !r.ok, ms: 9000 });
+  }));
+
   /* ── Phone access: the server moves to the new address, then the page follows ── */
   /* The app keeps running while its web server listens again somewhere else, which
    * takes a moment; the page waits for it to answer from the new address. */
@@ -350,7 +392,10 @@
     const isBrand = kind === "brand";
     let active = -1;
     const values = () => (hidden.value ? hidden.value.split(",").filter(Boolean) : []);
-    const show = (v) => (isBrand ? (labels["brand:" + v] || `Brand ${v}, from your link`) : orMode ? v.split("|").join(" or ") : v);
+    // "pokemon > 15" reads as "pokemon over 15": skipped only above that price.
+    const show = (v) => (isBrand ? (labels["brand:" + v] || `Brand ${v}, from your link`) : orMode ? v.split("|").join(" or ") : kind === "no" ? v.replace(/\s*>\s*/, " over ").replace(/\s*<\s*/, " under ") : v);
+    // A comma right after "> 12" is a decimal comma, not the end of the word.
+    const inPrice = () => kind === "no" && /[<>]\s*\d+$/.test(input.value);
     const render = () => {
       $$(".token", box).forEach((t) => t.remove());
       values().forEach((v) => {
@@ -364,7 +409,7 @@
       });
     };
     const add = (raw, label) => {
-      let v = String(raw).trim().replace(/,/g, " ");
+      let v = String(raw).trim().replace(/(\d),(\d)/g, "$1.$2").replace(/,/g, " ");
       if (!v) return;
       if (orMode) v = v.split(/\s+or\s+|\|/i).map((p) => p.trim()).filter(Boolean).join("|");
       if (isBrand && label) { labels["brand:" + v] = label; saveLabels(); }
@@ -379,8 +424,8 @@
       let data = {};
       try { data = await (await fetch(`/api/filters/${encodeURIComponent(tld())}/brands?q=${encodeURIComponent(q)}&catalog_ids=${encodeURIComponent(cats)}`)).json(); } catch (e) { data = {}; }
       if (input.value.trim() !== q) return;
-      const hits = (data.brands || []).slice(0, 8);
-      list.innerHTML = "";
+      const hits = data.brands || [];
+      list.innerHTML = ""; list.scrollTop = 0; active = -1; input.removeAttribute("aria-activedescendant");
       hits.forEach((b, i) => {
         const li = document.createElement("li");
         li.setAttribute("role", "option"); li.id = `opt-${i}`; li.dataset.v = b.id; li.dataset.label = b.title;
@@ -401,7 +446,7 @@
       const opts = list ? $$("li[data-v]", list) : [];
       if (e.key === "ArrowDown" && opts.length) { e.preventDefault(); active = (active + 1) % opts.length; }
       else if (e.key === "ArrowUp" && opts.length) { e.preventDefault(); active = (active - 1 + opts.length) % opts.length; }
-      else if (e.key === "Enter" || e.key === ",") {
+      else if (e.key === "Enter" || (e.key === "," && !inPrice())) {
         e.preventDefault();
         if (isBrand) { const o = opts[active >= 0 ? active : 0]; if (o) add(o.dataset.v, o.dataset.label); }
         else add(input.value);
@@ -410,7 +455,7 @@
       else if (e.key === "Backspace" && !input.value) { const v = values(); v.pop(); hidden.value = v.join(","); render(); changed(); return; }
       else return;
       opts.forEach((o, i) => o.setAttribute("aria-selected", i === active));
-      if (opts[active]) input.setAttribute("aria-activedescendant", opts[active].id);
+      if (opts[active]) { input.setAttribute("aria-activedescendant", opts[active].id); opts[active].scrollIntoView({ block: "nearest" }); }
     });
     if (!isBrand) input.addEventListener("blur", () => { if (input.value.trim()) add(input.value); });
     if (list) list.addEventListener("mousedown", (e) => { const li = e.target.closest("li[data-v]"); if (li) { e.preventDefault(); add(li.dataset.v, li.dataset.label); } });
@@ -583,7 +628,9 @@
     try {
       const r = await (await fetch("/api/finds?" + params)).json();
       feed.insertAdjacentHTML("beforeend", r.html);
-      if (r.more) { b.dataset.older = r.more; b.disabled = false; } else b.parentElement.remove();
+      keep = Math.max(keep, feed.children.length);
+      b.disabled = false;
+      if (r.more) b.dataset.older = r.more; else b.parentElement.hidden = true;
     } catch (err) { b.disabled = false; toast("Couldn't load older finds. Try again.", { bad: true }); }
   });
 
@@ -703,8 +750,11 @@ async function mark(card, value) {
       (seller ? `<dt>Seller rating</dt><dd>${esc(seller.textContent.trim())}</dd>` : `<dt>Seller rating</dt><dd class="t-muted">Vinted didn't share it for this listing</dd>`));
     const id = itemId(card); const t = card.dataset.tld;
     $("[data-qv=url]", qv).href = a.href;
-    $("[data-qv=buy]", qv).href = `https://www.vinted.${t}/transaction/buy/new?source_screen=item&transaction%5Bitem_id%5D=${id}`;
-    $("[data-qv=message]", qv).href = `https://www.vinted.${t}/items/${id}/want_it/new`;
+    // Without the seller's id there's nobody to address: Open on Vinted is the way in.
+    const sellerId = card.dataset.seller;
+    const msg = $("[data-qv=message]", qv);
+    msg.hidden = !sellerId;
+    if (sellerId) msg.href = `https://www.vinted.${t}/inbox/want_it?receiver_id=${sellerId}&item_id=${id}`;
     $("[data-toggle-save]", qv).setAttribute("aria-pressed", $(".item__save", card).getAttribute("aria-pressed"));
     openDialog("quickview", from);
   }
@@ -826,6 +876,23 @@ async function mark(card, value) {
     if (document.hidden) document.title = `(${unseen}) New finds · vinted-bot`;
   }
   document.addEventListener("visibilitychange", () => { if (!document.hidden) document.title = baseTitle; });
+  /* A page left open for days kept every find it was ever sent, photo and all, until the
+   * browser slowed down. Past this many cards the oldest go, as long as they're below the
+   * screen, so nothing moves under whoever is reading; "Show older finds" brings them back
+   * and raises the limit, so the next arrival doesn't undo it. */
+  const KEEP_CARDS = 120;
+  let keep = feed ? Math.max(KEEP_CARDS, feed.children.length) : 0;
+  function dropOldest() {
+    const older = $("[data-older]");
+    if (older && older.disabled) return; // loading: what comes back continues from the last card
+    let dropped = false;
+    while (feed.children.length > keep) {
+      const last = feed.lastElementChild;
+      if (!last.hidden && last.getBoundingClientRect().top < innerHeight) break;
+      last.remove(); dropped = true;
+    }
+    if (dropped && older) { older.dataset.older = feed.lastElementChild.dataset.seq; older.parentElement.hidden = false; }
+  }
   const liveFrom = feed && feed.dataset.live;
   if (liveFrom !== undefined && liveFrom !== null && "EventSource" in window) {
     let failures = 0;
@@ -836,7 +903,7 @@ async function mark(card, value) {
     es.addEventListener("item", (ev) => {
       let it; try { it = JSON.parse(ev.data); } catch (e) { return; }
       if (feed.hidden) { location.reload(); return; }
-      if (!feed.hasAttribute("data-filtered")) {
+      if (!feed.hasAttribute("data-still")) {
         const tpl = document.createElement("template"); tpl.innerHTML = it.html.trim();
         const card = tpl.content.firstElementChild;
         if (card) {
@@ -844,15 +911,17 @@ async function mark(card, value) {
           $$(".item.is-fresh", feed).forEach((c) => c.classList.remove("is-fresh"));
           feed.prepend(card); if (cursor >= 0) cursor += 1;
           showPill();
+          dropOldest();
         }
         const today = $("[data-today]"); if (today) today.textContent = String(Number(today.textContent) + 1);
       }
       bumpNew(1);
       const text = `New find: ${it.title}, ${it.total}`;
-      toast(text, { img: it.photo, ms: 6000, action: "Show", onAction: () => { const c = $(`.item[data-item-id="${it.id}"]`, feed); if (c) quickview(c); } });
+      const card = $(`.item[data-item-id="${it.id}"]`, feed); // none on a page that stays as it is
+      toast(text, { img: it.photo, ms: 6000, ...(card && { action: "Show", onAction: () => quickview(card) }) });
       if (soundOn) chirp();
       if (document.hidden && "Notification" in window && Notification.permission === "granted") {
-        try { new Notification(it.deal_pct ? `${it.deal_pct}% under typical: ${it.title}` : it.title, { body: `${it.total} incl. fees · ${it.search}`, icon: it.photo || undefined, tag: "vs-" + it.id }); } catch (e) { /* some browsers only allow this from a service worker */ }
+        try { new Notification(it.deal_pct && document.documentElement.dataset.dealBadges !== "off" ? `${it.deal_pct}% under typical: ${it.title}` : it.title, { body: `${it.total} incl. fees · ${it.search}`, icon: it.photo || undefined, tag: "vs-" + it.id }); } catch (e) { /* some browsers only allow this from a service worker */ }
       }
     });
   }
@@ -913,6 +982,22 @@ async function mark(card, value) {
       catch (err) { toast(text, { ok: r.ok, bad: !r.ok, ms: 9000 }); }
     });
   });
+  /* In the search editor: a sample to the channel or thread typed there, saved or not. */
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-test-thread]");
+    if (!b) return;
+    busy(b, async () => {
+      const thread = $("input", b.closest(".field")).value;
+      const r = await post(`/destinations/${b.dataset.testThread}/test`, { thread });
+      toast(r.message + (!r.ok && r.detail ? " " + r.detail : ""), { ok: r.ok, bad: !r.ok, ms: 9000 });
+    });
+  });
+  /* What was known about the saved channel says nothing about the one being typed. */
+  $$("[data-thread-now]").forEach((n) => $("input", n.closest(".field")).addEventListener("input", () => { n.hidden = true; }));
+  /* Adding the Discord bot to a server happens in another tab; coming back shows it. */
+  document.addEventListener("click", (e) => {
+    if (e.target.closest("[data-reload-after]")) window.addEventListener("focus", () => location.reload(), { once: true });
+  });
   /* "What it looks like": a sample alert drawn by the server with the card's options,
    * fetched when opened and again after each change while it is open. */
   async function loadSample(d) {
@@ -923,11 +1008,18 @@ async function mark(card, value) {
     } catch (e) { box.innerHTML = '<p class="t-sm">Couldn\'t reach vinted-bot. Is it still running?</p>'; }
   }
   $$("details[data-sample]").forEach((d) => d.addEventListener("toggle", () => { if (d.open) loadSample(d); }));
+  /* "N of M parts" on an Alerts card follows its boxes as they are ticked. */
+  $$("details[data-parts]").forEach((d) => d.addEventListener("change", () => {
+    const boxes = $$("input[name=show]", d), n = $("[data-parts-count]", d);
+    if (n) n.textContent = `${boxes.filter((b) => b.checked).length} of ${boxes.length} parts`;
+  }));
   $$("form[data-autosave]").forEach((f) => {
     const save = debounce(async () => {
       const r = await post(f.dataset.autosave, new FormData(f));
       $$("[data-error-for]", f).forEach((p) => { p.hidden = true; });
       const sample = $("details[data-sample][open]", f); if (r.ok && sample) loadSample(sample);
+      const nm = $("[name=name]", f), title = nm && document.getElementById(f.closest("[aria-labelledby]").getAttribute("aria-labelledby"));
+      if (r.ok && title) title.textContent = nm.value.trim();
       if (r.ok) toast("Saved", { ok: true });
       else {
         const p = $(`[data-error-for="${r.field}"]`, f);
@@ -967,10 +1059,6 @@ async function mark(card, value) {
     clearAddErrors();
     const err = $("[data-add-error]", addForm);
     const data = new FormData(addForm);
-    if (data.get("kind") === "telegram") {
-      if (!data.get("telegram_id")) { err.hidden = false; err.textContent = "Connect your chat first with the button above."; return; }
-      location.reload(); return;
-    }
     const btn = $("button[type=submit]", addForm);
     await busy(btn, async () => {
       const r = await post("/destinations", data);
@@ -992,31 +1080,31 @@ async function mark(card, value) {
   const picked = $("[data-kind-pick]:checked");
   if (picked) $$("[data-preview-for]").forEach((p) => { p.hidden = !p.dataset.previewFor.split(" ").includes(picked.value); });
 
-  /* ── Telegram bot token: checked with Telegram, then kept ── */
-  /* In the add-a-place choice (setup and the Alerts page) a good token swaps the
-   * BotFather steps for the pairing button; on the bot card it reloads the page. */
+  /* ── A bot's token: checked with Telegram or Discord, then kept ── */
+  /* In the add-a-place choice (setup and the Alerts page) a good Telegram token swaps the
+   * BotFather steps for the pairing button; on a bot's card it reloads the page. */
   document.addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-tg-token-save]");
+    const b = e.target.closest("[data-token-save]");
     if (!b || b.disabled) return;
-    const field = b.closest("[data-tg-token]");
+    const field = b.closest("[data-token]");
     const input = $("input", field);
     $$(".help--error", field).forEach((n) => n.remove());
     input.removeAttribute("aria-invalid");
     b.disabled = true;
     let r;
-    try { r = await post("/destinations/telegram/token", { telegram_token: input.value }); }
+    try { r = await post(field.dataset.token, { [input.name]: input.value }); }
     catch (err) { r = { ok: false, error: "Couldn't reach vinted-bot. Is it still running?" }; }
     finally { b.disabled = false; }
     if (!r.ok) {
       input.setAttribute("aria-invalid", "true");
-      const help = $("[data-tg-token-help]", field); if (help) help.hidden = true;
+      const help = $("[data-token-help]", field); if (help) help.hidden = true;
       const p = document.createElement("p"); p.className = "help help--error"; p.dataset.fieldError = "";
       p.innerHTML = icon("circle-alert") + `<span>${esc(r.error || "That didn't work.")}</span>`;
       field.appendChild(p); input.focus();
       return;
     }
     const choice = b.closest("[data-tg-choice]");
-    if (!choice) { sessionStorage.setItem("vs-after", JSON.stringify({ text: `Saved. vinted-bot now sends through @${r.bot}.` })); location.reload(); return; }
+    if (!choice) { sessionStorage.setItem("vs-after", JSON.stringify({ text: `Saved. This is your bot: ${r.bot}.` })); location.reload(); return; }
     input.value = "";
     const setup = $("[data-tg-setup]", choice); if (setup) setup.hidden = true;
     $$("[data-tg-bot]", choice).forEach((n) => { n.textContent = r.bot; });
@@ -1033,7 +1121,9 @@ async function mark(card, value) {
     const r = await post("/destinations/telegram/pair");
     if (r.error) return toast(r.error, { bad: true, ms: 9000 });
     $("[data-pair-command]", wrap).textContent = r.command;
-    const link = $("[data-pair-link]", wrap); if (r.link) { link.href = r.link; link.hidden = false; }
+    [["[data-pair-link]", r.link], ["[data-pair-group]", r.group_link], ["[data-pair-channel]", r.channel_link]].forEach(([sel, href]) => {
+      const a = $(sel, wrap); if (a && href) { a.href = href; a.hidden = false; }
+    });
     const qrWrap = $("[data-pair-qr-wrap]", wrap);
     if (qrWrap && r.link) { const box = $("[data-pair-qr]", qrWrap); box.dataset.qr = r.link; drawQr(box); qrWrap.hidden = false; }
     $("[data-pair-id]", wrap).value = r.id;
@@ -1070,6 +1160,23 @@ async function mark(card, value) {
     });
   }
 
+  /* ── Settings: one section at a time, picked in the side menu ── */
+  // Without this script every section shows on one long page, which still works.
+  const settingsPage = $(".settings[data-tabs]");
+  if (settingsPage) {
+    const tabs = $$(".snav a", settingsPage);
+    const sections = $$(".ssec[id]", settingsPage);
+    const showSection = (id, moved) => {
+      const current = sections.find((s) => s.id === id) || sections[0];
+      sections.forEach((s) => { s.hidden = s !== current; });
+      tabs.forEach((a) => a.setAttribute("aria-current", a.hash === `#${current.id}` ? "true" : "false"));
+      if (moved) window.scrollTo({ top: 0 });
+    };
+    // The browser jumped to the section's anchor; start from the top of the page instead.
+    showSection(location.hash.slice(1), Boolean(location.hash));
+    addEventListener("hashchange", () => showSection(location.hash.slice(1), true));
+  }
+
   /* ── Settings that save as you change them ────────── */
   $$("[data-setting]").forEach((el) => {
     const key = el.dataset.setting;
@@ -1080,7 +1187,10 @@ async function mark(card, value) {
       const r = await post("/settings", { key, value: value() });
       const help = $(`[data-setting-help="${key}"]`);
       if (r.ok) { el.removeAttribute("aria-invalid"); toast("Saved", { ok: true }); if (help) { help.className = "help"; help.textContent = value() ? "Saved." : "Off."; } }
-      else { el.setAttribute("aria-invalid", "true"); if (help) { help.className = "help help--error"; help.innerHTML = icon("circle-alert") + `<span>${esc(r.error)}</span>`; } else toast(r.error, { bad: true }); }
+      else {
+        // A switch that couldn't be changed goes back, so it never shows a state that isn't so.
+        if (el.type === "checkbox") el.checked = !el.checked;
+        el.setAttribute("aria-invalid", "true"); if (help) { help.className = "help help--error"; help.innerHTML = icon("circle-alert") + `<span>${esc(r.error)}</span>`; } else toast(r.error, { bad: true }); }
     };
     el.addEventListener("change", save);
   });
@@ -1161,4 +1271,34 @@ async function mark(card, value) {
   $$("form").forEach((f) => f.addEventListener("submit", () => {
     $$("[data-tokens]:not([data-tokens=brand]) input:not([type=hidden])", f).forEach((i) => i.dispatchEvent(new Event("blur")));
   }));
+
+  /* ── Opened from the Dock or taskbar while vinted-bot is stopped: say so (sw.js) ── */
+  if ("serviceWorker" in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register("/sw.js").catch(() => { /* not essential */ });
+  }
+
+  /* ── Which outside links get used (usage statistics, docs/telemetry.md) ── */
+  // Only a name from this list and where the link sat go to vinted-bot; never the address.
+  function outLink(href) {
+    let u; try { u = new URL(href); } catch (e) { return null; }
+    const host = u.hostname, path = u.pathname;
+    if (host === "ko-fi.com") return "kofi";
+    if (host === "github.com" && path.startsWith("/sponsors/")) return "sponsors";
+    if (host === "github.com" && path.startsWith("/jasp-nerd/vinted-bot")) {
+      if (path.includes("/issues")) return "issue";
+      if (path.includes("/releases")) return "release_notes";
+      if (path.includes("/docs/") || path.includes("/blob/")) return "docs";
+      return "star";
+    }
+    if (host === "vinted-bot.jaspnerd.dev") return "website";
+    if (/(^|\.)vinted\.[a-z.]+$/.test(host)) return "vinted";
+    return null;
+  }
+  document.addEventListener("click", (e) => {
+    const a = e.target instanceof Element ? e.target.closest("a[href^='http']") : null;
+    const name = a && outLink(a.href);
+    if (!name) return;
+    const place = new URL(a.href).searchParams.get("utm_medium") || location.pathname.split("/")[1] || "finds";
+    try { navigator.sendBeacon("/api/out", `${name}:${place}`); } catch (err) { /* not sent; fine */ }
+  }, true);
 })();

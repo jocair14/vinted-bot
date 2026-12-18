@@ -61,7 +61,9 @@ def item_json(notification: PendingNotification) -> dict[str, Any]:
         "seller": item.seller_login,
         # Rounded: a rating worked out from stars arrived as 0.9800000000000001.
         "seller_rating": round(item.seller_rating, 2) if item.seller_rating is not None else None,
-        "links": {"message_seller": item.message_url, "buy": item.buy_url},
+        # `buy` is the listing: Vinted makes a checkout page only once the buyer presses
+        # Buy now there. Kept because version 1 promised the field.
+        "links": {"message_seller": item.message_url, "buy": absolute(item.url, item.tld)},
         # --- added in version 2 ---
         "kind": notification.kind,
         "search_id": notification.query_id,
@@ -78,7 +80,32 @@ def item_json(notification: PendingNotification) -> dict[str, Any]:
         # Quiet hours in silent mode, or a tier the destination takes without a sound: a
         # receiver that makes noise should not for this one.
         "silent": notification.silent,
+        # --- added with the AI verdict; null without one ---
+        "ai": _ai(notification.ai_verdict),
     }
+
+
+def _ai(stored: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The AI's verdict, when the search has one and it arrived before the alert left."""
+    if not stored:
+        return None
+    return {key: stored.get(key) for key in _AI_FIELDS}
+
+
+# The parts of a verdict a receiver can act on; the model's own bookkeeping stays home.
+_AI_FIELDS = (
+    "decision",
+    "summary",
+    "reasons",
+    "fair_price_low",
+    "fair_price_high",
+    "currency",
+    "price_label",
+    "red_flags",
+    "ask_seller",
+    "language",
+    "model",
+)
 
 
 def payload(batch: list[PendingNotification]) -> dict[str, Any]:
@@ -160,7 +187,11 @@ class WebhookSender:
                 return SendResult(delivered=delivered, permanent_error=result.permanent_error)
             untried = [n.outbox_id for later in groups[index + 1 :] for n in later]
             return SendResult(
-                delivered=delivered, retry=[*result.retry, *untried], error=result.error
+                delivered=delivered,
+                retry=result.retry,
+                held=[*result.held, *untried],
+                retry_after_s=result.retry_after_s,
+                error=result.error,
             )
         return SendResult.ok(delivered)
 
@@ -181,12 +212,47 @@ class WebhookSender:
         except httpx.HTTPError as exc:
             return SendResult.transient(outbox_ids, f"could not reach the webhook: {exc}")
 
-        if response.is_success:
-            return SendResult.ok(outbox_ids)
-        if response.status_code in (httpx.codes.NOT_FOUND, httpx.codes.GONE):
-            return SendResult.gone(f"the endpoint answered {response.status_code}")
-        return SendResult.transient(outbox_ids, f"the endpoint answered {response.status_code}")
+        return _outcome(response, outbox_ids)
 
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+
+def _retry_after(response: httpx.Response) -> float:
+    """Retry-After in seconds, as the endpoint asked; a second when it did not say."""
+    try:
+        return max(float(response.headers.get("retry-after", "")), 0.0)
+    except ValueError:
+        return 1.0
+
+
+# Client errors that say "not now" rather than "not this": the endpoint timed out waiting
+# for us, or wants the request again later.
+_TRY_AGAIN = frozenset({httpx.codes.REQUEST_TIMEOUT, httpx.codes.TOO_EARLY})
+
+
+def _outcome(response: httpx.Response, outbox_ids: list[int]) -> SendResult:
+    """What the endpoint's answer means for these notifications.
+
+    Only a server error, a 408 or a 425 is tried again. A 400 rejected this payload, and
+    sending the same one again gets the same answer; a 401 or 403 refuses us altogether,
+    which only a change to the destination fixes; a 429 asks us to wait, and does not use
+    up a try.
+    """
+    status = response.status_code
+    if response.is_success:
+        return SendResult.ok(outbox_ids)
+    if status in (httpx.codes.NOT_FOUND, httpx.codes.GONE):
+        return SendResult.gone(f"the endpoint answered {status}")
+    if status in (httpx.codes.UNAUTHORIZED, httpx.codes.FORBIDDEN):
+        return SendResult.gone(
+            f"the endpoint refused us ({status}); check its address, secret and headers"
+        )
+    if status == httpx.codes.TOO_MANY_REQUESTS:
+        return SendResult.slow_down(
+            outbox_ids, "the endpoint asked us to slow down (429)", _retry_after(response)
+        )
+    if status < httpx.codes.INTERNAL_SERVER_ERROR and status not in _TRY_AGAIN:
+        return SendResult(error=f"the endpoint rejected it ({status})")
+    return SendResult.transient(outbox_ids, f"the endpoint answered {status}")

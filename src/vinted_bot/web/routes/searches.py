@@ -16,10 +16,12 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 
-from vinted_bot.db.repo import DuplicateSearchError, Query
+from vinted_bot import managed
+from vinted_bot.db.repo import DuplicateSearchError, Query, RouteThread
 from vinted_bot.engine import health, validation
 from vinted_bot.engine.validation import InvalidInputError
-from vinted_bot.web import core, data, forms, security, views
+from vinted_bot.vinted.errors import RestingError, VintedError
+from vinted_bot.web import available, core, data, forms, security, views
 
 router = APIRouter()
 
@@ -101,6 +103,8 @@ async def _editor(
             "f": values,
             "errors": errors or {},
             "dests": await data.destinations(context),
+            "threads": await context.repo.route_threads(query.id) if query else {},
+            "discord_bot": await managed.discord_bot(context.repo) is not None,
             "countries": views.COUNTRIES,
             "slots": views.SLOT_COLORS,
             "presets": forms.INTERVAL_PRESETS,
@@ -110,12 +114,14 @@ async def _editor(
             "typical": [views.money(v, c) for c, v in typical.items()],
             "link_price": _link_price(values),
             "blocked_count": len(blocked),
+            "excluded_count": len(await context.repo.excluded_everywhere()),
             "currency": views.symbol(views.currency_for(values["tld"])),
             # For the page to relabel the price fields when the site changes.
             "currencies": {t: views.symbol(views.currency_for(t)) for t, _, _ in views.COUNTRIES},
             "previews": context.previews is not None,
             "builder": context.taxonomy is not None,
             "existing": existing,
+            "ai_ready": context.ai is not None and context.ai.service is not None,
         },
         status_code=status_code,
     )
@@ -179,6 +185,9 @@ async def create_search(request: Request) -> Response:
     )
     if parsed is None:
         return await _editor(request, values, query=None, errors=errors, status_code=400)
+    thread_names, errors = await _thread_names(context, parsed.threads, {})
+    if errors:
+        return await _editor(request, values, query=None, errors=errors, status_code=400)
     try:
         query_id = await context.repo.add_query(
             name=parsed.name,
@@ -190,7 +199,7 @@ async def create_search(request: Request) -> Response:
         )
     except InvalidInputError as exc:
         return await _refused(request, values, None, exc)
-    await context.repo.set_routes(query_id, parsed.destination_ids)
+    await context.repo.set_routes(query_id, parsed.destination_ids, parsed.threads, thread_names)
     await data.remember_brand_names(context.repo, values["labels"])
     return core.redirect(
         core.url("search_detail", id=query_id),
@@ -235,8 +244,10 @@ async def bulk(request: Request) -> Response:
 @router.get("/searches/{query_id}/edit")
 async def edit_search(request: Request, query_id: int, copy: bool = False) -> Response:
     query = await _query(request, query_id)
-    routes = await core.ctx(request).repo.explicit_routes(query_id)
-    values = forms.values_from_query(query, routes)
+    repo = core.ctx(request).repo
+    routes = await repo.explicit_routes(query_id)
+    threads = {place: thread.id for place, thread in (await repo.route_threads(query_id)).items()}
+    values = forms.values_from_query(query, routes, threads)
     # Opened straight after "Duplicate": saving it is what starts the copy.
     values["resume"] = copy and query.paused
     return await _editor(request, values, query=query)
@@ -252,6 +263,10 @@ async def update_search(request: Request, query_id: int) -> Response:
     )
     if parsed is None:
         return await _editor(request, values, query=query, errors=errors, status_code=400)
+    before = await context.repo.route_threads(query_id)
+    thread_names, errors = await _thread_names(context, parsed.threads, before)
+    if errors:
+        return await _editor(request, values, query=query, errors=errors, status_code=400)
     try:
         await context.repo.update_query(
             replace(
@@ -266,7 +281,7 @@ async def update_search(request: Request, query_id: int) -> Response:
         )
     except InvalidInputError as exc:
         return await _refused(request, values, query, exc)
-    await context.repo.set_routes(query_id, parsed.destination_ids)
+    await context.repo.set_routes(query_id, parsed.destination_ids, parsed.threads, thread_names)
     await data.remember_brand_names(context.repo, values["labels"])
     if values["resume"] and query.paused:
         # A copy waits paused until it is saved the way someone wants it; this is that save.
@@ -279,6 +294,33 @@ async def update_search(request: Request, query_id: int) -> Response:
         core.url("search_detail", id=query_id),
         "Changes saved. They apply from the next check.",
     )
+
+
+async def _thread_names(
+    context: core.WebContext, threads: dict[int, str | None], before: dict[int, RouteThread]
+) -> tuple[dict[int, str | None], dict[str, str]]:
+    """What Discord calls the channels picked for a search, and an error for each one that
+    alerts can't go to. One that was already saved never keeps the rest from being saved."""
+    names: dict[int, str | None] = {}
+    errors: dict[str, str] = {}
+    for place, thread_id in threads.items():
+        destination = await context.repo.get_destination(place)
+        if destination is None or destination.kind != "discord":
+            continue
+        field = f"thread_{place}"
+        saved = before.get(place)
+        if saved is not None and saved.id != thread_id:
+            saved = None
+        if saved is not None and saved.name:
+            continue
+        try:
+            names[place] = await data.discord_channel_name(
+                context, destination.config, thread_id, field=field
+            )
+        except InvalidInputError as exc:
+            if saved is None:
+                errors[field] = exc.message
+    return names, errors
 
 
 async def _refused(
@@ -383,6 +425,43 @@ async def search_detail(request: Request, query_id: int) -> Response:
         },
         snapshot=snapshot,
     )
+
+
+@router.get("/searches/{query_id}/available")
+async def available_now(request: Request, query_id: int) -> Response:
+    """What already is on Vinted for this search. Asks Vinted, so only a click leads here."""
+    context = core.ctx(request)
+    query = await _query(request, query_id)
+    page: dict[str, Any] = {
+        "nav": "searches",
+        "query": query,
+        "color": views.color_css(query.color),
+        "found": None,
+        "problem": None,
+        "paused_until": None,
+    }
+    status_code = 200
+    if context.previews is None:
+        page["problem"] = "This page works while the app itself is running."
+        status_code = 503
+    else:
+        try:
+            found = await available.find(context.repo, context.previews, query)
+        except RestingError as exc:
+            page["paused_until"] = views.clock(
+                int(time.time() + exc.rest_s) + 60, await core.timezone(context)
+            )
+        except VintedError as exc:
+            page["problem"] = f"Vinted didn't answer: {exc}."
+            status_code = 502
+        else:
+            page["found"] = {
+                "items": [views.offer_view(item) for item in found.outcome.matched],
+                "seen": found.outcome.seen,
+                "full": [f"vinted.{site}" for site in found.full],
+                "removed": views.removed_view(found.outcome.removed),
+            }
+    return await core.render(request, "search-available.html", page, status_code=status_code)
 
 
 async def _yesterday_by_now(context: core.WebContext, query_id: int, tz: Any) -> int:

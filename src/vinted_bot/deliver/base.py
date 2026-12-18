@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from vinted_bot.db.repo import PendingNotification
 from vinted_bot.deals import TIERS, Tier
@@ -15,6 +15,11 @@ class SendResult:
 
     delivered: list[int] = field(default_factory=list)
     retry: list[int] = field(default_factory=list)
+    # Back in the queue without counting as a try: never sent because something before
+    # them in the batch stopped it, or turned away only because the server asked us to
+    # wait (a 429). Counting those gave up on alerts nothing was wrong with; the outbox's
+    # expiry still bounds how long they wait.
+    held: list[int] = field(default_factory=list)
     retry_after_s: float | None = None
     permanent_error: str | None = None
     error: str | None = None
@@ -22,6 +27,12 @@ class SendResult:
     # The destination's server refused more until then (unix seconds): stop sending to it
     # until that moment, with `error` as the reason shown on the Alerts page.
     pause_until: int | None = None
+    # What the platform called each message it accepted, by outbox id, for the ones a
+    # later AI verdict can edit (one listing per message, on Telegram and Discord).
+    refs: dict[int, str] = field(default_factory=dict)
+    # Why the thread, topic or channel picked for these could not be posted to. What was
+    # delivered went to the place's main channel instead.
+    thread_problem: str | None = None
 
     @property
     def failure(self) -> str | None:
@@ -37,6 +48,11 @@ class SendResult:
         cls, outbox_ids: list[int], error: str, retry_after_s: float | None = None
     ) -> SendResult:
         return cls(delivered=[], retry=outbox_ids, retry_after_s=retry_after_s, error=error)
+
+    @classmethod
+    def slow_down(cls, outbox_ids: list[int], error: str, retry_after_s: float) -> SendResult:
+        """The server asked us to wait (a 429): nothing wrong with these, try again later."""
+        return cls(delivered=[], held=outbox_ids, retry_after_s=retry_after_s, error=error)
 
     @classmethod
     def gone(cls, reason: str) -> SendResult:
@@ -69,6 +85,19 @@ class Sender(Protocol):
         ...
 
     async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class Editor(Protocol):
+    """A channel that can change a message it already sent: Telegram and Discord.
+
+    How an AI verdict that arrives after its alert reaches it: the alert is edited in place
+    rather than followed by a second message.
+    """
+
+    async def edit(self, notification: PendingNotification) -> SendResult:
+        """Redraw the alert `notification.reply_ref` names, verdict included."""
+        ...
 
 
 class SenderConfigError(ValueError):

@@ -13,18 +13,21 @@ been alive more than how fast it is used.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Final
 
+from vinted_bot import telemetry
 from vinted_bot.db import Database
 from vinted_bot.log import get_logger
 from vinted_bot.vinted import headers as hdr
 from vinted_bot.vinted import urls
 from vinted_bot.vinted.errors import BlockedError, NetworkError
 from vinted_bot.vinted.proxies import QUARANTINE_BLOCKED_S, QUARANTINE_NETWORK_S, ProxyRotation
+from vinted_bot.vinted.traffic import Traffic
 from vinted_bot.vinted.transport import Transport, TransportError, TransportPool
 
 log = get_logger(__name__)
@@ -44,6 +47,20 @@ LOCALE_COOKIE = "anonymous-iso-locale"
 # at the worst possible moment.
 _JUST_MINTED_S: Final = 30
 
+# How often a session's request count is written back, at most.
+_NOTE_EVERY_S: Final = 60.0
+
+
+DIRECT = "direct"
+
+
+def route_of(proxy: str | None) -> str:
+    """How a session's route is stored: a fingerprint of its proxy, never the address
+    itself (a proxy URL often carries a password), or DIRECT."""
+    if proxy is None:
+        return DIRECT
+    return hashlib.sha256(proxy.encode()).hexdigest()[:16]
+
 
 @dataclass(slots=True)
 class Session:
@@ -60,6 +77,8 @@ class Session:
     # Set when Vinted refused a request made with this session (401 or 403). Lets
     # `invalidate` and `rotate` tell the refused session from its replacement.
     failed: bool = False
+    # When note_request last stored the count (epoch seconds).
+    noted_at: float = 0.0
 
     def age_s(self, now: int | None = None) -> int:
         return (now if now is not None else int(time.time())) - self.created_at
@@ -88,7 +107,9 @@ class SessionManager:
         *,
         rotate_after_minutes: int = 60,
         proxies: ProxyRotation | None = None,
+        traffic: Traffic | None = None,
     ) -> None:
+        self.traffic = traffic or Traffic()
         self._db = db
         self._pool: TransportPool | None = None
         self._transport: Transport | None = None
@@ -148,15 +169,23 @@ class SessionManager:
         async with self._lock(tld):
             await self._drop(tld)
 
-    async def rotate(self, tld: str, *, blocked: bool = False) -> Session:
+    async def rotate(self, tld: str) -> Session:
         """Replace a session outright, with a different browser persona.
 
-        When the old one was refused rather than merely old, its route is set aside too:
-        a new cookie down the same blocked path buys nothing. A replacement minted moments
-        ago is kept, as in `invalidate`.
+        The new one is made before a working one is let go: Vinted often turns the
+        homepage away while searches on an existing session carry on, and dropping that
+        session first turned a refused homepage into every search on the site failing. A
+        session already marked failed goes first, and a replacement minted moments ago is
+        kept, as in `invalidate`.
         """
-        await self.discard(tld, blocked=blocked)
-        return await self.get(tld)
+        async with self._lock(tld):
+            current = self._cache.get(tld)
+            if current is not None and current.failed:
+                await self._drop(tld)
+            elif current is not None and current.age_s() < _JUST_MINTED_S:
+                log.debug("session.already_replaced", tld=tld, age_s=current.age_s())
+                return current
+            return await self.bootstrap(tld)
 
     async def discard(self, tld: str, *, blocked: bool = False) -> None:
         """Drop a refused session without minting its replacement.
@@ -180,8 +209,22 @@ class SessionManager:
         await self._db.execute("DELETE FROM sessions WHERE tld = ?", (tld,))
         return current
 
+    async def take_turn(self, tld: str, *, ahead: bool = False, can_wait: bool = False) -> Session:
+        """The site's session, returned when one request may be sent with it (see `Traffic`).
+
+        The session current after the wait is the one to use. If it was dropped meanwhile,
+        the turn is given up and the line joined again once there is a new one: turns kept
+        while a homepage loads would all be used in the same instant.
+        """
+        while True:
+            await self.get(tld)
+            await self.traffic.turn(ahead=ahead, can_wait=can_wait)
+            if (session := self._usable(self._cache.get(tld))) is not None:
+                return session
+
     async def bootstrap(self, tld: str) -> Session:
         """Load the site's homepage the way a browser would, and keep what it sets."""
+        await self.traffic.turn(ahead=True)  # every search on this site is waiting for it
         identity = hdr.pick_identity()
         proxy = self._proxies.acquire()
         root = urls.site_root(tld)
@@ -215,6 +258,7 @@ class SessionManager:
 
         cookies = dict(response.cookies)
         if SESSION_COOKIE not in cookies:
+            self.traffic.refused(None)  # a challenge page, sent with a 200
             raise BlockedError(
                 f"vinted.{tld} served a page but set no {SESSION_COOKIE} cookie. "
                 "Run the check in docs/troubleshooting.md to see whether your address is "
@@ -232,14 +276,23 @@ class SessionManager:
         await self._save(session)
         self._cache[tld] = session
         log.info("session.created", tld=tld, cookies=len(cookies), via_proxy=proxy is not None)
+        telemetry.count("sessions_created")
         return session
 
     async def note_request(self, session: Session) -> None:
-        """Record that a session was used. Cheap bookkeeping the health view reads."""
+        """Count a request made with a session; stored at most once a minute.
+
+        Searches checked every second made this a database write per request, several a
+        second, for a counter nothing needs to the second.
+        """
         session.request_count += 1
+        now = time.time()
+        if now - session.noted_at < _NOTE_EVERY_S:
+            return
+        session.noted_at = now
         await self._db.execute(
             "UPDATE sessions SET last_used_at = ?, request_count = ? WHERE tld = ?",
-            (int(time.time()), session.request_count, session.tld),
+            (int(now), session.request_count, session.tld),
         )
 
     async def merge_cookies(self, session: Session, new_cookies: dict[str, str]) -> None:
@@ -252,10 +305,11 @@ class SessionManager:
     async def _save(self, session: Session) -> None:
         await self._db.execute(
             "INSERT INTO sessions (tld, cookies_json, user_agent, created_at, last_used_at, "
-            "request_count) VALUES (?, ?, ?, ?, ?, ?) "
+            "request_count, route) VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(tld) DO UPDATE SET cookies_json = excluded.cookies_json, "
             "user_agent = excluded.user_agent, created_at = excluded.created_at, "
-            "last_used_at = excluded.last_used_at, request_count = excluded.request_count",
+            "last_used_at = excluded.last_used_at, request_count = excluded.request_count, "
+            "route = excluded.route",
             (
                 session.tld,
                 json.dumps(session.cookies),
@@ -263,16 +317,37 @@ class SessionManager:
                 session.created_at,
                 int(time.time()),
                 session.request_count,
+                route_of(session.proxy),
             ),
         )
 
+    def _proxy_for(self, route: str | None) -> tuple[bool, str | None]:
+        """The proxy a stored route stands for: (found, proxy or None for direct).
+
+        Not found when that proxy is no longer configured, or the route was never stored
+        while proxies are in use: replaying the cookie another way is what to avoid.
+        """
+        if route == DIRECT:
+            return True, None
+        if route is None:
+            return not self._proxies.enabled, None
+        for proxy in self._proxies.proxies:
+            if route_of(proxy) == route:
+                return True, proxy
+        return False, None
+
     async def _load(self, tld: str) -> Session | None:
         row = await self._db.fetch_one(
-            "SELECT cookies_json, user_agent, created_at, request_count FROM sessions "
+            "SELECT cookies_json, user_agent, created_at, request_count, route FROM sessions "
             "WHERE tld = ?",
             (tld,),
         )
         if row is None:
+            return None
+        found, proxy = self._proxy_for(row["route"])
+        if not found:
+            log.info("session.route_gone", tld=tld)
+            await self._db.execute("DELETE FROM sessions WHERE tld = ?", (tld,))
             return None
 
         try:
@@ -291,4 +366,5 @@ class SessionManager:
             identity=hdr.identity_for_user_agent(row["user_agent"]),
             created_at=int(row["created_at"]),
             request_count=int(row["request_count"]),
+            proxy=proxy,
         )

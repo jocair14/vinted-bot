@@ -23,14 +23,19 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from vinted_bot import telemetry
 from vinted_bot.config import MAX_BACKOFF_S, Settings
 from vinted_bot.db.repo import Query, QueryState, RejectedListing, Repo
 from vinted_bot.engine import dedup, filters, quiet, rates, wakeups
+from vinted_bot.engine.ai import GATE_WAIT_S, AiRunner
+from vinted_bot.engine.health import INVALID_SEARCH
 from vinted_bot.log import get_logger
 from vinted_bot.vinted.client import PER_PAGE, VintedClient
 from vinted_bot.vinted.errors import (
+    ApiChangedError,
     AuthExpiredError,
     BlockedError,
+    InvalidSearchError,
     MalformedResponseError,
     NetworkError,
     RateLimitedError,
@@ -80,6 +85,10 @@ _LOOKUP_PAUSE_S = 600.0
 # seconds is just hammering: from here on a 401 backs off like any other refusal.
 _AUTH_FAILURES_BEFORE_BACKOFF = 3
 
+# Refusals of a search's parameters (HTTP 400) in a row before it is paused. One could be
+# Vinted having a bad minute; several in a row are the search itself.
+_INVALID_BEFORE_PAUSE = 3
+
 # A gap since the last good check longer than this many check intervals (or than the
 # freshness window, whichever is longer) means the app was off or blocked; see dedup.
 _CATCH_UP_INTERVALS = 3
@@ -118,8 +127,10 @@ class Poller:
         start_delay_s: float = 0.0,
         rng: random.Random | None = None,
         woke: asyncio.Event | None = None,
+        ai: AiRunner | None = None,
     ) -> None:
         self.query = query
+        self._ai = ai
         self._repo = repo
         self._client = client
         self._sessions = sessions
@@ -134,6 +145,7 @@ class Poller:
         self._rules = filters.Rules(query)
         self._consecutive_errors = 0
         self._consecutive_auth_failures = 0
+        self._invalid_in_a_row = 0
         # Seller lookups are off until then after Vinted refused one (epoch seconds).
         self._lookups_paused_until = 0.0
         # Completed checks, so the supervisor can tell a poller that crashed straight away
@@ -147,6 +159,8 @@ class Poller:
         # than one currency; see engine/rates.py.
         self._rates: dict[str, Decimal] = {}
         self._log = log.bind(query_id=query.id, query=query.name, tld=query.tld)
+        # When Vinted started refusing this search, for how long blocks last.
+        self._blocked_since: float | None = None
 
     async def run(self) -> None:
         """Check on a schedule until the stop event is set."""
@@ -160,8 +174,12 @@ class Poller:
         try:
             await self._check()
         except AuthExpiredError as exc:
+            telemetry.count("checks_auth_expired")
             return await self._auth_expired(exc)
         except BlockedError as exc:
+            telemetry.count("checks_blocked")
+            if self._blocked_since is None:
+                self._blocked_since = time.monotonic()
             # Vinted is refusing this client. A fresh cookie will not change that, so back
             # off hard and come back with a different session. The session is only
             # dropped here: minting the replacement is the next check's first step, so a
@@ -176,19 +194,17 @@ class Poller:
             )
             return delay
         except RateLimitedError as exc:
+            telemetry.count("checks_rate_limited")
             self._consecutive_errors += 1
             await self._repo.record_failure(self.query.id, "http_429", str(exc))
-            delay = exc.retry_after or self._backoff()
+            # Capped like the backoff: a search must never look stuck to the health check.
+            delay = min(exc.retry_after, MAX_BACKOFF_S) if exc.retry_after else self._backoff()
             self._log.warning("poll.rate_limited", site=self._site, retry_in_s=round(delay))
             return float(delay)
         except MalformedResponseError as exc:
-            # Not a retry problem: either the response shape changed or something was
-            # served in its place. Keep going at normal pace and make it visible.
-            self._consecutive_errors += 1
-            await self._repo.record_failure(self.query.id, "malformed", str(exc))
-            self._log.error("poll.malformed_response", site=self._site, error=str(exc))
-            return self._interval()
+            return await self._unexpected_answer(exc)
         except NetworkError as exc:
+            telemetry.count("checks_network_error")
             self._consecutive_errors += 1
             await self._repo.record_failure(self.query.id, "network", str(exc))
             delay = self._backoff(cap=_NETWORK_BACKOFF_CAP_S)
@@ -199,7 +215,12 @@ class Poller:
 
         self._consecutive_errors = 0
         self._consecutive_auth_failures = 0
+        self._invalid_in_a_row = 0
         self.successes += 1
+        telemetry.count("checks_ok")
+        if self._blocked_since is not None:
+            telemetry.sample("block_minutes", (time.monotonic() - self._blocked_since) / 60)
+            self._blocked_since = None
         return self._interval()
 
     async def _auth_expired(self, exc: AuthExpiredError) -> float:
@@ -221,6 +242,53 @@ class Poller:
             retry_in_s=round(delay),
         )
         return delay
+
+    async def _unexpected_answer(self, exc: MalformedResponseError) -> float:
+        """An answer that is not a catalog. Returns how long to wait."""
+        if isinstance(exc, InvalidSearchError):
+            telemetry.count("checks_invalid_search")
+            return await self._refused_search(exc)
+        self._consecutive_errors += 1
+        if isinstance(exc, ApiChangedError):
+            # The endpoint is gone (404): only a new version of the app fixes that, and
+            # asking every few seconds until then fixes nothing. Loud, and on the ladder.
+            telemetry.count("checks_api_changed")
+            await self._repo.record_failure(self.query.id, "api_changed", str(exc))
+            delay = self._backoff()
+            self._log.error(
+                "poll.api_changed", site=self._site, error=str(exc), retry_in_s=round(delay)
+            )
+            return delay
+        # Not a retry problem: either the response shape changed or something was served
+        # in its place. Keep going at normal pace and make it visible.
+        telemetry.count("checks_malformed")
+        await self._repo.record_failure(self.query.id, "malformed", str(exc))
+        self._log.error("poll.malformed_response", site=self._site, error=str(exc))
+        return self._interval()
+
+    async def _refused_search(self, exc: InvalidSearchError) -> float:
+        """Vinted refused the search's own parameters (400): asking again with the same
+        filters gets the same answer. Backs off, and after a few refusals in a row pauses
+        the search and says so, rather than asking every few seconds forever."""
+        self._consecutive_errors += 1
+        self._invalid_in_a_row += 1
+        await self._repo.record_failure(self.query.id, INVALID_SEARCH, str(exc))
+        if self._invalid_in_a_row < _INVALID_BEFORE_PAUSE:
+            delay = self._backoff()
+            self._log.warning(
+                "poll.search_refused", site=self._site, error=str(exc), retry_in_s=round(delay)
+            )
+            return delay
+        await self._repo.set_paused(self.query.id, True)
+        self._log.error("poll.search_paused", site=self._site, error=str(exc))
+        notice = (
+            f'Vinted keeps refusing the search "{self.query.name}" ({exc}), so it is paused. '
+            "Edit its filters on the dashboard, then resume it."
+        )
+        if await self._repo.queue_status_notice(notice) and self._work_available is not None:
+            self._work_available.set()
+        # The supervisor stops a paused search's loop on its next pass.
+        return MAX_BACKOFF_S
 
     async def _fetch(self) -> tuple[list[Item], bool]:
         """Every site's first page, in order, and whether each page was full.
@@ -281,13 +349,22 @@ class Poller:
         else:
             announced = await self._judge(
                 selection.new,
-                too_old=self._too_old(selection.too_old, now=now, window_s=window_s),
+                too_old=self._too_old(
+                    selection.too_old,
+                    now=now,
+                    window_s=window_s,
+                    excluded_everywhere=await self._repo.excluded_everywhere(),
+                ),
                 now=now,
                 window_s=window_s,
             )
 
         if announced and self._work_available is not None:
             self._work_available.set()
+        telemetry.count("items_seen", len(items))
+        telemetry.count("items_new", len(selection.new))
+        if not quiet:
+            telemetry.count("alerts_queued", announced)
 
         await self._repo.record_success(
             self.query.id,
@@ -336,10 +413,14 @@ class Poller:
         except perhaps one, and a first page of ninety-six would be ninety-six requests.
         """
         blocked = frozenset(await self._repo.blocked_seller_ids())
+        everywhere = await self._repo.excluded_everywhere()
         keep = [
             item
             for item in unseen
-            if self._rules.check(item, blocked_sellers=blocked, rates=self._rates) is None
+            if self._rules.check(
+                item, blocked_sellers=blocked, rates=self._rates, excluded_everywhere=everywhere
+            )
+            is None
         ]
         pick = dedup.first_run_pick(keep, self._settings.first_run_mode) if announce else []
         if not keep:
@@ -357,13 +438,21 @@ class Poller:
         return len(pick) if destination_ids else 0
 
     def _too_old(
-        self, entries: list[tuple[Item, int]], *, now: int, window_s: int
+        self,
+        entries: list[tuple[Item, int]],
+        *,
+        now: int,
+        window_s: int,
+        excluded_everywhere: list[str],
     ) -> list[RejectedListing]:
         """Log listings that turned up after the freshness window, unless a rule skips them
         anyway: "Not sent" should show what the search would have wanted."""
         rejected = []
         for item, listed in entries:
-            if self._rules.check(item, rates=self._rates) is not None:
+            if (
+                self._rules.check(item, rates=self._rates, excluded_everywhere=excluded_everywhere)
+                is not None
+            ):
                 continue
             detail = (
                 f"already on Vinted {round((now - listed) / 60)} min ago; this search "
@@ -388,8 +477,11 @@ class Poller:
             return 0
         verdicts = _Verdicts(rejected=list(too_old))
         blocked = frozenset(await self._repo.blocked_seller_ids())
+        everywhere = await self._repo.excluded_everywhere()
         for item in candidates:
-            rejection = self._rules.check(item, blocked_sellers=blocked, rates=self._rates)
+            rejection = self._rules.check(
+                item, blocked_sellers=blocked, rates=self._rates, excluded_everywhere=everywhere
+            )
             if rejection is None:
                 rejection, final = await self._judge_seller(item, verdicts)
             else:
@@ -413,6 +505,7 @@ class Poller:
         self._apply_mute(verdicts)
         hold_until, silent = await self._apply_quiet_hours(verdicts)
         destination_ids = await self._repo.destination_ids_for_query(self.query.id)
+        ai, gate_until = self._ai_for_check()
         await self._repo.record_new_items(
             self.query,
             verdicts.matched,
@@ -424,7 +517,13 @@ class Poller:
             hold_until=hold_until,
             silent=silent,
             keep_raw=self._settings.keep_raw_json,
+            ai_pending=ai is not None,
+            gate_until=gate_until,
         )
+        # After the alerts are safely queued: the AI adds to them, never holds them up
+        # beyond the gate's few seconds.
+        if ai is not None:
+            await ai.submit_all(self.query, verdicts.announce, typical)
         if waits or carried:
             await self._repo.save_seller_waits(self.query.id, waits)
         return len(verdicts.announce) if destination_ids else 0
@@ -568,6 +667,15 @@ class Poller:
                 hint="seller country and rating filters need seller lookups, which this "
                 "build cannot do yet; listings are passed through unjudged",
             )
+
+    def _ai_for_check(self) -> tuple[AiRunner | None, int | None]:
+        """The AI, if this search's finds are to be judged, and until when a gated search
+        holds its alerts for the verdict."""
+        if self._ai is None or not self._ai.wanted(self.query):
+            return None, None
+        if self.query.ai_mode != "gate":
+            return self._ai, None
+        return self._ai, int(time.time()) + GATE_WAIT_S
 
     def _apply_mute(self, verdicts: _Verdicts) -> None:
         """Announce nothing while the search is muted; log what was held back and why."""

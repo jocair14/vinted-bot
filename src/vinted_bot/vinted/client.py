@@ -8,13 +8,14 @@ assumed it was are the ones whose issue trackers fill up with tracebacks.
 
 from __future__ import annotations
 
-import asyncio
 import random
 import time
 from collections.abc import Callable
+from decimal import Decimal
 from http import HTTPStatus
 from typing import Any, Final, Literal, TypeVar
 
+from vinted_bot import telemetry
 from vinted_bot.log import get_logger
 from vinted_bot.vinted import headers as hdr
 from vinted_bot.vinted import urls
@@ -49,11 +50,14 @@ _TIME_SKEW_RANGE_S = (0, 180)
 
 # Vinted answers a search from a cache that it shares between everyone asking that same
 # search and refreshes every two minutes (measured November 2026: about ninety listings
-# land at once, on the same second from two different addresses). Trailing spaces in the
-# words change nothing about the results but are part of the cache's key, so each check
-# pads them with a count taken from the clock. Every second of this cycle gets its own
-# count, and the cycle is longer than the cache lives, so no check reads a stale answer.
-_CACHE_MISS_CYCLE_S = 180
+# land at once, on the same second from two different addresses). The lowest price is part
+# of the cache's key, so each check lowers it by less than a cent, by an amount taken from
+# the clock: every second of this cycle gets its own amount, and the cycle is longer than
+# the cache lives, so no check reads a stale answer. It goes down rather than up so a
+# listing at exactly the lowest price still matches. The words are left alone: padding
+# them broke Vinted's lookup of a bare ISBN or barcode (issue #55).
+_CACHE_MISS_CYCLE_S = 999
+_CACHE_MISS_STEP = Decimal("0.00001")
 
 # Vinted's ways of saying "your token is no longer valid" inside a body: the numeric code
 # of /api/v2, and the string code of the svc-* services.
@@ -69,26 +73,13 @@ _RequestStyle = Literal["catalogue", "api", "page"]
 _T = TypeVar("_T")
 
 
-class Pace:
-    """Spaces requests out to at most `per_s` a second, in the order they asked.
-
-    Each caller reserves the next free moment and waits for it outside the lock, so a
-    burst of searches comes due on the same tick and leaves one after another instead of
-    all at once.
-    """
-
-    def __init__(self, per_s: float) -> None:
-        self._gap_s = 1.0 / per_s
-        self._next = 0.0
-        self._lock = asyncio.Lock()
-
-    async def wait(self) -> None:
-        async with self._lock:
-            now = time.monotonic()
-            start = max(now, self._next)
-            self._next = start + self._gap_s
-        if start > now:
-            await asyncio.sleep(start - now)
+def _cache_missing_floor(price_from: str | None, now: int) -> str:
+    """The search's lowest price, moved by less than a cent so this second's check is its
+    own entry in Vinted's cache. 50 becomes 49.99001 to 49.99999; none becomes 0.00001 to
+    0.00999."""
+    offset = (now % _CACHE_MISS_CYCLE_S + 1) * _CACHE_MISS_STEP
+    floor = Decimal(price_from) if price_from else Decimal(0)
+    return f"{floor - offset if floor > offset else offset:.5f}"
 
 
 class VintedClient:
@@ -101,14 +92,16 @@ class VintedClient:
         *,
         keep_raw: bool = False,
         rng: random.Random | None = None,
-        searches_per_s: float | None = None,
     ) -> None:
         self._transport = transport
         self._sessions = sessions
         self._keep_raw = keep_raw
         self._rng = rng or random.Random()
-        # Every search goes through the same address, and Vinted counts them together.
-        self._pace = Pace(searches_per_s) if searches_per_s else None
+
+    @property
+    def rest_s(self) -> float:
+        """How much longer to ask Vinted nothing that can wait, after it refused something."""
+        return self._sessions.traffic.rest_s
 
     async def search(self, tld: str, params: dict[str, str]) -> list[Item]:
         """Return the current first page of a search, newest first.
@@ -122,17 +115,36 @@ class VintedClient:
         """
         return await self._search(tld, params, per_page=PER_PAGE)
 
-    async def _search(self, tld: str, params: dict[str, str], *, per_page: int) -> list[Item]:
-        if self._pace is not None:
-            await self._pace.wait()
-        query = urls.catalogue_params(params)
-        now = int(time.time())
-        padding = " " * (now % _CACHE_MISS_CYCLE_S + 1)
-        query["search_text"] = query.get("search_text", "") + padding
-        query["per_page"] = str(per_page)
-        query["time"] = str(now - self._rng.randint(*_TIME_SKEW_RANGE_S))
+    async def search_now(
+        self,
+        tld: str,
+        params: dict[str, str],
+        *,
+        per_page: int = PER_PAGE,
+        can_wait: bool = False,
+    ) -> list[Item]:
+        """A search someone is waiting for, renewing an expired session once on the way.
+
+        A saved search leaves that to its next check, seconds later. A page has no next
+        check, and with every search paused nothing else would renew the session either.
+        """
+        try:
+            return await self._search(tld, params, per_page=per_page, can_wait=can_wait)
+        except AuthExpiredError:
+            await self._sessions.invalidate(tld)
+            return await self._search(tld, params, per_page=per_page, can_wait=can_wait)
+
+    async def _search(
+        self, tld: str, params: dict[str, str], *, per_page: int, can_wait: bool = False
+    ) -> list[Item]:
+        query = {**urls.catalogue_params(params), "per_page": str(per_page)}
         return await self._request(
-            tld, urls.catalog_endpoint(tld), "catalogue", query, self._read_items(tld)
+            tld,
+            urls.catalog_endpoint(tld),
+            "catalogue",
+            query,
+            self._read_items(tld),
+            can_wait=can_wait,
         )
 
     async def seller(self, tld: str, seller_id: int) -> SellerProfile | None:
@@ -149,6 +161,7 @@ class VintedClient:
             {"localize": "false"},
             lambda response: _read_seller(response, tld),
             gone_ok=True,
+            ahead=True,
         )
 
     async def seller_items(self, tld: str, seller_id: int, per_page: int = 20) -> list[Item]:
@@ -180,7 +193,7 @@ class VintedClient:
             return parse_item_page(response.text, tld, item_id)
 
         return await self._request(
-            tld, urls.item_url(tld, item_id), "page", None, read, gone_ok=True
+            tld, urls.item_url(tld, item_id), "page", None, read, gone_ok=True, ahead=True
         )
 
     def _read_items(self, tld: str) -> Callable[[Response], list[Item]]:
@@ -231,7 +244,7 @@ class VintedClient:
             )
 
         try:
-            await self._diagnostic_search(tld)
+            await self.search_now(tld, {"order": "newest_first"}, per_page=1)
         except VintedError as exc:
             problem, message = _catalog_failure(site, exc)
             return finish(
@@ -250,14 +263,14 @@ class VintedClient:
             message=f"{site} is reachable from this computer and searches work.",
         )
 
-    async def _diagnostic_search(self, tld: str) -> None:
-        """One small unfiltered search, renewing an expired session once on the way."""
-        params = {"order": "newest_first"}
-        try:
-            await self._search(tld, params, per_page=1)
-        except AuthExpiredError:
-            await self._sessions.invalidate(tld)
-            await self._search(tld, params, per_page=1)
+    def _as_of_now(self, query: dict[str, str]) -> dict[str, str]:
+        """A search's parameters with the ones that depend on when it is sent."""
+        now = int(time.time())
+        return {
+            **query,
+            "price_from": _cache_missing_floor(query.get("price_from"), now),
+            "time": str(now - self._rng.randint(*_TIME_SKEW_RANGE_S)),
+        }
 
     async def _request(
         self,
@@ -268,30 +281,37 @@ class VintedClient:
         read: Callable[[Response], _T],
         *,
         gone_ok: bool = False,
+        ahead: bool = False,
+        can_wait: bool = False,
     ) -> _T:
         """One GET through the site's session, read by `read`, with errors typed.
 
         `gone_ok` lets 404 and 410 through to `read` for callers to whom "not there" is
-        an answer. A refusal, whether in the status or in the body, marks the session as
-        failed so that replacing it is not mistaken for a replacement already done.
+        an answer; `ahead` is for what an alert waits for and `can_wait` for what nothing
+        does (see `Traffic`). A refusal marks the session as failed, so that replacing it
+        is not mistaken for a replacement already done.
         """
-        session = await self._sessions.get(tld)
+        session = await self._sessions.take_turn(tld, ahead=ahead, can_wait=can_wait)
         transport = self._transport or self._sessions.transport_for(session)
         if style == "catalogue":
             headers = hdr.catalogue_headers(
                 tld, session.identity, locale=session.locale, anon_id=session.anon_id
             )
+            params = self._as_of_now(params or {})
         elif style == "api":
             headers = hdr.api_headers(tld, session.identity, referer=urls.site_root(tld))
         else:
             headers = hdr.page_headers(tld, session.identity)
 
+        started = time.monotonic()
         try:
             response = await transport.get(
                 url, headers=headers, cookies=session.cookie_header, params=params
             )
         except TransportError as exc:
             raise NetworkError(str(exc)) from exc
+        if style == "catalogue":
+            telemetry.sample("vinted_search_ms", (time.monotonic() - started) * 1000)
 
         try:
             if not (gone_ok and response.status_code in _GONE_STATUSES):
@@ -318,7 +338,7 @@ def raise_for_status(response: Response, tld: str) -> None:
         raise BlockedError(f"vinted.{tld} refused the request with {status}", status_code=status)
 
     if status == HTTPStatus.TOO_MANY_REQUESTS:
-        raise RateLimitedError(_retry_after(response))
+        raise RateLimitedError(response.retry_after)
 
     if status == HTTPStatus.NOT_FOUND:
         raise ApiChangedError(
@@ -387,16 +407,6 @@ def _catalog_failure(site: str, exc: VintedError) -> tuple[str, str]:
         f"{site} answered the search with something unexpected ({exc}). If this keeps "
         "happening, update the app."
     )
-
-
-def _retry_after(response: Response) -> float | None:
-    raw = response.headers.get("retry-after")
-    if raw is None:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        return None
 
 
 def _json_object(response: Response, tld: str) -> dict[str, Any]:

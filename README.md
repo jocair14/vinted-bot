@@ -77,6 +77,10 @@ The same command works on any Linux and on a Raspberry Pi with 64-bit Raspberry 
 curl -LsSf https://raw.githubusercontent.com/jasp-nerd/vinted-bot/main/install.sh | sh
 ```
 
+Closing the browser doesn't stop it. To open the dashboard again later, click the
+**vinted-bot** icon (Applications on a Mac, the Start menu or desktop on Windows, your apps
+menu on Linux) or type `vinted-bot` in a terminal.
+
 Prefer to read a script before running it? Download [install.sh](https://github.com/jasp-nerd/vinted-bot/blob/main/install.sh) or [install.ps1](https://github.com/jasp-nerd/vinted-bot/blob/main/install.ps1) first; each explains its steps at the top.
 
 ### Docker
@@ -139,6 +143,7 @@ Or open it directly: **[Open in Claude](https://claude.ai/new?q=Please%20help%20
 **Getting told**
 
 - Discord cards with the photo gallery, the total price and Buy, Message and Open buttons.
+- A Discord channel or thread per search, or a Telegram topic, all from one place.
 - Telegram photo cards, plus `/list`, `/pause` and `/add` to manage searches from the chat.
 - ntfy push notifications to your phone, no account needed.
 - Email, Slack, Pushover, Gotify, Matrix and more through [Apprise](https://github.com/caronc/apprise).
@@ -155,6 +160,7 @@ Or open it directly: **[Open in Claude](https://claude.ai/new?q=Please%20help%20
 - Setup on first run: paste a link or build the search, then send a test alert.
 - No settings file to edit: the Telegram bot, a password and a switch to open the dashboard on your phone are all in it.
 - "Not sent": every skipped listing with the reason it was skipped.
+- "Available now": what is already on Vinted for a search, cheapest first, with your filters on price, words and condition applied.
 - A watchlist for price drops and sold items, and for new uploads from a seller.
 - Stats: finds per day, the busiest hours, the typical price per search, how many alerts got through.
 
@@ -191,9 +197,29 @@ Or open it directly: **[Open in Claude](https://claude.ai/new?q=Please%20help%20
 <br><sub>Stats</sub>
 </details>
 
+## AI verdict (optional)
+
+Write what you want in your own words, and a language model reads each new find of that
+search and adds one line to its alert: a match, a maybe or not it, why, and a fair price
+for the total with buyer protection. For example: "AI: maybe. Right model and size, but the
+soles look worn (fair price about 35-55 EUR)", with a "Check:" line when something in the
+listing deserves a second look.
+
+- **Off until you turn it on**, per search. Searches without a wish never call a model.
+- **The alert never waits for it**: Telegram and Discord alerts are edited when the verdict
+  arrives a few seconds later. Or choose "Only alert on a match" for a busy search, which
+  waits at most 8 seconds and lists what it skipped, with the reason, under Not sent.
+- **You pick who runs the model**: one click to connect [OpenRouter](https://openrouter.ai)
+  (Claude Haiku 5.5 by default, about $0.60 per 1,000 finds with photos), a key from
+  OpenAI, Gemini or Groq, Ollama or LM Studio on your own computer for free, or the Codex
+  CLI with your ChatGPT plan. A daily spending limit is on by default.
+- Verdicts in English, French or Dutch.
+
+How to set it up, what it costs and what is sent where: [docs/ai.md](https://github.com/jasp-nerd/vinted-bot/blob/main/docs/ai.md).
+
 ## Updating
 
-- **Installer:** click **Update now** when the dashboard says a new version is out, or run the install command again. Settings, Updates can also install new versions by itself at night.
+- **Installer:** it installs new versions by itself at night (switch that off in Settings, Updates). Or click **Update now** when the dashboard or a status alert says a new version is out, or run the install command again.
 - **Docker:** `docker compose pull && docker compose up -d`
 - **NAS:** pull the new image with the NAS's own container update (Unraid: Docker, Check for Updates).
 
@@ -201,15 +227,9 @@ Your searches are kept, and database changes apply by themselves at startup. Wha
 
 ## Stopping and uninstalling
 
-With the installer, how to stop it depends on whether you said yes to starting at login:
-
-| | Started at login | Not started at login |
-|---|---|---|
-| Windows (PowerShell) | `Get-Process vinted-bot \| Stop-Process` (it starts again when you sign in) | the same |
-| macOS | `launchctl bootout gui/$(id -u)/io.github.jasp-nerd.vinted-bot` (it starts again when you log in) | `pkill -f 'vinted-bot run'` |
-| Linux | `systemctl --user stop vinted-bot` (it starts again when you log in) | `pkill -f 'vinted-bot run'` |
-
-Running the install command again starts it again. To remove it, run the uninstaller for your system. It stops vinted-bot, removes it and its start-at-login entry, and keeps your searches in case you come back: they stay in `%LOCALAPPDATA%\vinted-bot` on Windows, `~/Library/Application Support/vinted-bot` on macOS and `~/.local/share/vinted-bot` on Linux, until you delete that folder.
+To stop it, use **Stop vinted-bot** in Settings, General, or type `vinted-bot stop`. It
+stays stopped, even after a restart, until you open it again with the vinted-bot icon or
+by typing `vinted-bot`. To remove it, run the uninstaller for your system. It stops vinted-bot, removes it and its start-at-login entry, and keeps your searches in case you come back: they stay in `%LOCALAPPDATA%\vinted-bot` on Windows, `~/Library/Application Support/vinted-bot` on macOS and `~/.local/share/vinted-bot` on Linux, until you delete that folder.
 
 ```powershell
 powershell -ExecutionPolicy ByPass -c '$env:VINTED_BOT_UNINSTALL=1; irm https://raw.githubusercontent.com/jasp-nerd/vinted-bot/main/install.ps1 | iex'
@@ -237,6 +257,7 @@ With Docker: `docker compose down` stops it; `docker compose down -v` also delet
 
 - [Running it somewhere](https://github.com/jasp-nerd/vinted-bot/blob/main/docs/self-hosting.md): your own computer, a Raspberry Pi, Docker, a NAS, a cloud server, backups and updates.
 - [Configuration](https://github.com/jasp-nerd/vinted-bot/blob/main/docs/configuration.md): every setting, the command line, each kind of destination and the dashboard password. Nothing is required to start.
+- [AI verdict](https://github.com/jasp-nerd/vinted-bot/blob/main/docs/ai.md): connecting a model, what it costs and what it sends.
 - [Troubleshooting](https://github.com/jasp-nerd/vinted-bot/blob/main/docs/troubleshooting.md): nothing arrives, "stale", 403s, and the one-line test that shows whether Vinted answers your connection.
 - [How it works](https://github.com/jasp-nerd/vinted-bot/blob/main/docs/architecture.md) and [the rules](https://github.com/jasp-nerd/vinted-bot/blob/main/docs/legal.md), for the curious.
 - [llms.txt](https://github.com/jasp-nerd/vinted-bot/blob/main/llms.txt): the setup guide an AI assistant reads.

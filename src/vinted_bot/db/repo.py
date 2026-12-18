@@ -106,6 +106,8 @@ class Query:
     seller_min_rating: float | None = None
     seller_min_reviews: int | None = None
     skip_unrated_sellers: bool = False
+    # Skip sellers Vinted marks as a business. Read from the search results; free.
+    skip_business_sellers: bool = False
     # Only alert when the total is at least this many percent under the typical price.
     deal_only_pct: int | None = None
     max_age_min: int | None = None
@@ -126,6 +128,15 @@ class Query:
     # Announce nothing until this time (unix seconds). Set from an alert's mute button,
     # never from the edit form, so saving the form does not end or start a mute.
     muted_until: int | None = None
+    # The optional AI verdict: what the buyer wants in their own words, and whether the AI
+    # adds its verdict to alerts ('annotate') or holds them for it ('gate'). See ai/.
+    ai_wish: str | None = None
+    ai_mode: str = "off"
+    ai_photos: bool = False
+
+    @property
+    def wants_ai(self) -> bool:
+        return self.ai_mode != "off" and self.ai_wish is not None
 
     def margin_on(self, item: Item) -> Decimal | None:
         """What reselling this listing would leave, or None without a resale price."""
@@ -208,6 +219,15 @@ class Destination:
 
 
 @dataclass(frozen=True, slots=True)
+class ListingDetails:
+    """What only a listing's own page says, read for places that show it."""
+
+    description: str | None = None
+    shipping_price: Decimal | None = None
+    shipping_currency: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PendingNotification:
     """One queued notification, joined with what it needs to render."""
 
@@ -236,11 +256,46 @@ class PendingNotification:
     margin: Decimal | None = None
     # The seller's country (ISO code), when a seller lookup has told us.
     seller_country: str | None = None
+    # Whether the alert may say how far under the typical price it is; off when the
+    # dashboard's "Show deal badges" switch is.
+    show_deal: bool = True
+    # The AI's verdict on this listing for this search, as stored (ai.judge.Verdict).
+    ai_verdict: dict[str, Any] | None = None
+    # For an 'ai_update': what the platform called the alert it edits, or None when that
+    # alert cannot be edited (it went out in a digest, or never went out).
+    reply_ref: str | None = None
+    # The thread or topic the search posts to in this place, if it picked one; None
+    # means the place's own (see migration 0014).
+    thread_id: str | None = None
+    # Why the last alert for that thread went to the place's main channel instead.
+    thread_problem: str | None = None
+    # Read from the listing's page just before sending, for a place that shows them.
+    details: ListingDetails | None = None
 
     @property
     def deal_pct(self) -> int | None:
         """Percent under the typical price, for a "deal" badge. None without history."""
         return deal_percent(self.item.total_price, self.typical_price)
+
+
+@dataclass(frozen=True, slots=True)
+class RouteThread:
+    """The channel, thread or topic a search picked in a place."""
+
+    id: str
+    # What Discord calls it, when it could be asked.
+    name: str | None = None
+    # Why alerts could not go there and went to the main channel instead.
+    problem: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CachedVerdict:
+    """A stored AI verdict: the model that gave it, its decision, and the whole verdict."""
+
+    model: str
+    decision: str
+    verdict: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +354,9 @@ class FeedItem:
     typical_price: Decimal | None
     seller_country: str | None
     mark: str | None
+    # The AI's verdict on it ('alert', 'maybe' or 'skip') and its one-sentence reason.
+    ai_decision: str | None = None
+    ai_summary: str | None = None
 
     @property
     def deal_pct(self) -> int | None:
@@ -351,6 +409,8 @@ class AppSettings:
     latest_version: str | None
     # Install a newer release by itself, in the small hours; off unless someone asks.
     auto_update: bool
+    # The "24% under typical" badge on finds and in alerts.
+    deal_badges: bool = True
 
 
 THEMES = ("system", "light", "dark")
@@ -466,6 +526,7 @@ def _validated(query: Query) -> Query:
         )
     resale_price = validation.parse_price(query.resale_price, field="resale_price")
     min_margin = validation.parse_price(query.min_margin, field="min_margin")
+    ai_wish, ai_mode = validation.parse_ai(query.ai_wish, query.ai_mode)
     if min_margin is not None and resale_price is None:
         raise validation.InvalidInputError(
             "min_margin", "Set what it resells for first: the margin is worked out from that."
@@ -474,7 +535,7 @@ def _validated(query: Query) -> Query:
         query,
         name=validation.parse_name(query.name, fallback=f"vinted.{query.tld}"),
         poll_interval_s=validation.parse_interval(query.poll_interval_s, default=60),
-        banned_keywords=validation.parse_words(query.banned_keywords, field="banned_keywords"),
+        banned_keywords=validation.parse_excluded_words(query.banned_keywords),
         include_terms=validation.parse_words(query.include_terms, field="include_terms"),
         regex=validation.parse_regex(query.regex),
         min_total_price=min_price,
@@ -497,6 +558,8 @@ def _validated(query: Query) -> Query:
         resale_fee_pct=validation.parse_fee_pct(query.resale_fee_pct),
         resale_shipping=validation.parse_price(query.resale_shipping, field="resale_shipping"),
         min_margin=min_margin,
+        ai_wish=ai_wish,
+        ai_mode=ai_mode,
     )
 
 
@@ -532,6 +595,7 @@ def _query_columns(query: Query) -> dict[str, Any]:
         "seller_min_rating": query.seller_min_rating,
         "seller_min_reviews": query.seller_min_reviews,
         "skip_unrated_sellers": int(query.skip_unrated_sellers),
+        "skip_business_sellers": int(query.skip_business_sellers),
         "deal_only_pct": query.deal_only_pct,
         "max_age_min": query.max_age_min,
         "color": query.color,
@@ -545,6 +609,9 @@ def _query_columns(query: Query) -> dict[str, Any]:
         "resale_fee_pct": query.resale_fee_pct,
         "resale_shipping": _real(query.resale_shipping),
         "min_margin": _real(query.min_margin),
+        "ai_wish": query.ai_wish,
+        "ai_mode": query.ai_mode,
+        "ai_photos": int(query.ai_photos),
     }
 
 
@@ -604,6 +671,18 @@ def _item_values(item: Item, now: int, *, keep_raw: bool) -> tuple[Any, ...]:
 # dashboard tab resumes from, so it would miss every find until the count caught up.
 _SEQ_FLOOR_KEY = "items_seq_floor"
 
+# Outbox rows ready to be claimed: waiting and due, or claimed by a send whose lease ran
+# out without an answer. One worker serves a destination at a time, so a live send never
+# outlasts its own lease and is never claimed twice.
+_DUE = (
+    "((o.status = 'pending' AND o.next_attempt_at <= :now) "
+    "OR (o.status = 'sending' AND o.lease_expires_at < :now)) "
+    # An AI verdict edits the alert it is about, so it waits until that alert has gone
+    # out, or never will (then there is nothing to edit, and the dispatcher says so).
+    "AND (o.kind != 'ai_update' OR EXISTS (SELECT 1 FROM outbox r WHERE r.id = o.reply_to "
+    "AND r.status IN ('sent', 'failed', 'cancelled')))"
+)
+
 # Every insert of a listing goes through this, so `seq` — the feed's cursor — is always
 # assigned. Writes are serialised on one connection, so MAX(seq) + 1 cannot race.
 # A second search finding a stored listing may know its seller's country when the first
@@ -628,7 +707,8 @@ _FEED_SELECT = (
     "q.color AS feed_query_color, "
     "COALESCE(i.seller_country, sc.country) AS known_seller_country, "
     "CASE WHEN fqi.query_id IS NULL THEN i.typical_price ELSE fqi.typical_price END "
-    "AS feed_typical_price FROM items i "
+    "AS feed_typical_price, v.decision AS ai_decision, "
+    "json_extract(v.verdict_json, '$.summary') AS ai_summary FROM items i "
     "LEFT JOIN item_marks m ON m.item_id = i.item_id "
     "LEFT JOIN seller_cache sc ON sc.seller_id = i.seller_id "
     "LEFT JOIN query_items fqi ON fqi.rowid = ("
@@ -636,7 +716,26 @@ _FEED_SELECT = (
     "  WHERE qi.item_id = i.item_id AND qi.status = 'matched' "
     "  ORDER BY qi.first_seen_at LIMIT 1) "
     "LEFT JOIN queries q ON q.id = fqi.query_id "
+    "LEFT JOIN ai_verdicts v ON v.id = ("
+    "  SELECT qa.ai_verdict_id FROM query_items qa "
+    "  WHERE qa.item_id = i.item_id AND qa.ai_verdict_id IS NOT NULL "
+    "  ORDER BY qa.first_seen_at LIMIT 1) "
 )
+
+# How far under its typical price a find is, as a fraction (as deals.deal_percent counts
+# it), or NULL without a typical price.
+_FEED_TYPICAL = "(CASE WHEN fqi.query_id IS NULL THEN i.typical_price ELSE fqi.typical_price END)"
+_FEED_DEAL = (
+    f"(CASE WHEN {_FEED_TYPICAL} > 0 AND i.total_price IS NOT NULL "
+    f"THEN ({_FEED_TYPICAL} - i.total_price) / {_FEED_TYPICAL} END)"
+)
+FeedOrder = Literal["newest", "cheap", "deal"]
+_FEED_ORDER: dict[FeedOrder, str] = {
+    "newest": "i.seq DESC",
+    "cheap": "COALESCE(i.total_price, i.price) IS NULL, COALESCE(i.total_price, i.price), "
+    "i.seq DESC",
+    "deal": f"{_FEED_DEAL} IS NULL, {_FEED_DEAL} DESC, i.seq DESC",
+}
 
 # A listing belongs in the feed if a search matched it or a seller watch turned it up.
 # Listings seeded by a first check, or stored only so an item watch can render, do not.
@@ -659,6 +758,8 @@ def _feed_item(row: aiosqlite.Row) -> FeedItem:
         # From the listing's own record, or from any seller lookup since.
         seller_country=row["known_seller_country"],
         mark=row["mark"],
+        ai_decision=row["ai_decision"],
+        ai_summary=row["ai_summary"],
     )
 
 
@@ -702,6 +803,61 @@ def _pending(row: aiosqlite.Row) -> PendingNotification:
             shipping=_money(row["resale_shipping"]),
         ),
         seller_country=row["known_seller_country"],
+        ai_verdict=json.loads(row["ai_verdict_json"]) if row["ai_verdict_json"] else None,
+        reply_ref=row["reply_ref"],
+        thread_id=row["route_thread_id"],
+        thread_problem=row["route_thread_problem"],
+    )
+
+
+async def _settle_gate(
+    conn: aiosqlite.Connection,
+    query_id: int,
+    item_id: int,
+    *,
+    verdict: CachedVerdict | None,
+    now: int,
+) -> None:
+    """Release a find's alerts held for the AI, or drop them on "skip".
+
+    Only the hold the gate added is cut short: an alert also held for quiet hours keeps
+    waiting for the morning.
+    """
+    if verdict is None or verdict.decision != "skip":
+        await conn.execute(
+            "UPDATE outbox SET next_attempt_at = ? WHERE kind = 'listing' AND query_id = ? "
+            "AND item_id = ? AND status = 'pending' AND held_until IS NULL "
+            "AND next_attempt_at > ?",
+            (now, query_id, item_id, now),
+        )
+        return
+    cursor = await conn.execute(
+        "SELECT 1 FROM outbox WHERE kind = 'listing' AND query_id = ? AND item_id = ? "
+        "AND status IN ('sending', 'sent') LIMIT 1",
+        (query_id, item_id),
+    )
+    if await cursor.fetchone() is not None:
+        # Too late: it went out when the hold ran out. The edit says what the AI thought.
+        return
+    await conn.execute(
+        "UPDATE outbox SET status = 'cancelled', last_error = 'the AI said it is not a match' "
+        "WHERE kind = 'listing' AND query_id = ? AND item_id = ? AND status = 'pending'",
+        (query_id, item_id),
+    )
+    await conn.execute(
+        "UPDATE query_items SET status = 'rejected', announced = 0 "
+        "WHERE query_id = ? AND item_id = ?",
+        (query_id, item_id),
+    )
+    summary = str(verdict.verdict.get("summary") or "")
+    await conn.execute(
+        "INSERT INTO rejections (query_id, item_id, reason, detail, title, total_price, "
+        "currency, photo_url, url, created_at) "
+        "SELECT ?, item_id, 'ai_skip', ?, title, COALESCE(total_price, price), currency, "
+        "photo_url, url, ? FROM items WHERE item_id = ? "
+        "ON CONFLICT(query_id, item_id) DO UPDATE SET reason = excluded.reason, "
+        "detail = excluded.detail, created_at = excluded.created_at",
+        (query_id, summary[:500], now, item_id),
     )
 
 
@@ -736,21 +892,26 @@ class Repo:
         `filters` takes any other `Query` field by name — include_terms, regex,
         quiet_start and the rest — so callers name what they set and nothing else.
         """
-        if (existing := await self.find_query_by_url(url)) is not None:
-            raise DuplicateSearchError(existing)
-        return await self._insert_query(
-            name=name,
-            url=url,
-            tld=tld,
-            params=params,
-            poll_interval_s=poll_interval_s,
-            banned_keywords=banned_keywords,
-            max_total_price=max_total_price,
-            **filters,
-        )
+        async with self._db.transaction() as conn:
+            # In the same transaction as the insert, so a second copy of the app (or the
+            # CLI) adding the same link at the same moment cannot slip in between.
+            if (existing := await self.find_query_by_url(url)) is not None:
+                raise DuplicateSearchError(existing)
+            return await self._insert_query(
+                conn,
+                name=name,
+                url=url,
+                tld=tld,
+                params=params,
+                poll_interval_s=poll_interval_s,
+                banned_keywords=banned_keywords,
+                max_total_price=max_total_price,
+                **filters,
+            )
 
     async def _insert_query(
         self,
+        conn: aiosqlite.Connection,
         *,
         name: str,
         url: str,
@@ -763,6 +924,7 @@ class Repo:
     ) -> int:
         count = int(await self._db.fetch_value("SELECT COUNT(*) FROM queries") or 0)
         filters.setdefault("color", PALETTE[count % len(PALETTE)])
+        paused = bool(filters.pop("paused", False))
         query = _validated(
             Query(
                 id=0,
@@ -771,7 +933,7 @@ class Repo:
                 tld=tld,
                 params=params,
                 poll_interval_s=poll_interval_s,
-                paused=False,
+                paused=paused,
                 banned_keywords=banned_keywords or [],
                 max_total_price=max_total_price,
                 **filters,
@@ -780,13 +942,12 @@ class Repo:
         columns = _query_columns(query)
         now = int(time.time())
         names = [*columns, "created_at", "updated_at"]
-        async with self._db.transaction() as conn:
-            cursor = await conn.execute(
-                f"INSERT INTO queries ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
-                (*columns.values(), now, now),
-            )
-            query_id = cursor.lastrowid or 0
-            await conn.execute("INSERT INTO query_state (query_id) VALUES (?)", (query_id,))
+        cursor = await conn.execute(
+            f"INSERT INTO queries ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
+            (*columns.values(), now, now),
+        )
+        query_id = cursor.lastrowid or 0
+        await conn.execute("INSERT INTO query_state (query_id) VALUES (?)", (query_id,))
         return query_id
 
     async def update_query(self, query: Query) -> Query:
@@ -839,8 +1000,18 @@ class Repo:
         original = await self.get_query(query_id)
         if original is None:
             return None
+        # One transaction: a crash halfway used to leave an unpaused copy with no routes,
+        # which sends to every place there is.
+        async with self._db.transaction() as conn:
+            return await self._insert_copy(conn, original, name)
+
+    async def _insert_copy(
+        self, conn: aiosqlite.Connection, original: Query, name: str | None
+    ) -> int:
         # The one way to watch a link twice: the copy is meant to get different filters.
         copy_id = await self._insert_query(
+            conn,
+            paused=True,
             name=name or f"{original.name} (copy)"[: validation.MAX_NAME_LENGTH],
             url=original.url,
             tld=original.tld,
@@ -856,6 +1027,7 @@ class Repo:
             seller_min_rating=original.seller_min_rating,
             seller_min_reviews=original.seller_min_reviews,
             skip_unrated_sellers=original.skip_unrated_sellers,
+            skip_business_sellers=original.skip_business_sellers,
             deal_only_pct=original.deal_only_pct,
             max_age_min=original.max_age_min,
             color=original.color,
@@ -869,12 +1041,16 @@ class Repo:
             resale_fee_pct=original.resale_fee_pct,
             resale_shipping=original.resale_shipping,
             min_margin=original.min_margin,
+            ai_wish=original.ai_wish,
+            ai_mode=original.ai_mode,
+            ai_photos=original.ai_photos,
         )
-        await self.set_paused(copy_id, True)
-        await self._db.execute(
-            "INSERT INTO query_destinations (query_id, destination_id) "
-            "SELECT ?, destination_id FROM query_destinations WHERE query_id = ?",
-            (copy_id, query_id),
+        await conn.execute(
+            "INSERT INTO query_destinations "
+            "(query_id, destination_id, thread_id, thread_name, thread_problem) "
+            "SELECT ?, destination_id, thread_id, thread_name, thread_problem "
+            "FROM query_destinations WHERE query_id = ?",
+            (copy_id, original.id),
         )
         return copy_id
 
@@ -943,6 +1119,7 @@ class Repo:
             seller_min_rating=row["seller_min_rating"],
             seller_min_reviews=row["seller_min_reviews"],
             skip_unrated_sellers=bool(row["skip_unrated_sellers"]),
+            skip_business_sellers=bool(row["skip_business_sellers"]),
             deal_only_pct=row["deal_only_pct"],
             max_age_min=row["max_age_min"],
             color=row["color"],
@@ -957,6 +1134,9 @@ class Repo:
             resale_shipping=_money(row["resale_shipping"]),
             min_margin=_money(row["min_margin"]),
             muted_until=row["muted_until"],
+            ai_wish=row["ai_wish"],
+            ai_mode=row["ai_mode"],
+            ai_photos=bool(row["ai_photos"]),
         )
 
     # --- Search state --------------------------------------------------------------
@@ -1049,12 +1229,17 @@ class Repo:
         Ids are handed out in upload order, so every lower id existed then too. Thinned to
         one step a minute: a coarser step only makes the "already listed by" answer later,
         never earlier, so it can never call a fresh listing old.
+
+        Rows only ever go in with a higher id and a later time, so the newest row holds
+        the latest time too: read through the primary key, not by scanning for MAX(seen_at)
+        on every check.
         """
         at = now if now is not None else int(time.time())
         await self._db.execute(
             "INSERT INTO id_clock (item_id, seen_at) SELECT ?, ? "
             "WHERE ? > COALESCE((SELECT MAX(item_id) FROM id_clock), 0) "
-            "AND ? >= COALESCE((SELECT MAX(seen_at) FROM id_clock), 0) + ?",
+            "AND ? >= COALESCE("
+            "(SELECT seen_at FROM id_clock ORDER BY item_id DESC LIMIT 1), 0) + ?",
             (item_id, at, item_id, at, _ID_CLOCK_STEP_S),
         )
 
@@ -1123,21 +1308,27 @@ class Repo:
             (json.dumps(config), destination_id),
         )
 
+    async def rename_destination(self, destination_id: int, name: str) -> None:
+        await self._db.execute(
+            "UPDATE destinations SET name = ? WHERE id = ?", (name, destination_id)
+        )
+
     async def deactivate_destination(self, destination_id: int, reason: str) -> None:
         """Stop sending to a destination for good.
 
         Used when the far end says the target is gone — a deleted webhook, a bot the user
         blocked. Retrying those forever is what gets an address rate-limited or banned.
         """
-        await self._db.execute(
-            "UPDATE destinations SET active = 0, deactivated_reason = ? WHERE id = ?",
-            (reason[:500], destination_id),
-        )
-        await self._db.execute(
-            "UPDATE outbox SET status = 'cancelled', last_error = ? "
-            "WHERE destination_id = ? AND status IN ('pending', 'sending')",
-            (f"destination disabled: {reason[:200]}", destination_id),
-        )
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "UPDATE destinations SET active = 0, deactivated_reason = ? WHERE id = ?",
+                (reason[:500], destination_id),
+            )
+            await conn.execute(
+                "UPDATE outbox SET status = 'cancelled', last_error = ? "
+                "WHERE destination_id = ? AND status IN ('pending', 'sending')",
+                (f"destination disabled: {reason[:200]}", destination_id),
+            )
 
     async def note_destination_failure(self, destination_id: int) -> None:
         await self._db.execute(
@@ -1200,15 +1391,40 @@ class Repo:
             (query_id, destination_id),
         )
 
-    async def set_routes(self, query_id: int, destination_ids: Iterable[int]) -> list[int]:
+    async def set_routes(
+        self,
+        query_id: int,
+        destination_ids: Iterable[int],
+        threads: Mapping[int, str | None] | None = None,
+        thread_names: Mapping[int, str | None] | None = None,
+    ) -> list[int]:
         """Replace a search's routes in one go; empty means "every destination".
+
+        `threads` sets the thread or topic for some of them (None or "" for the place's
+        own); a route it does not mention keeps the thread it had. `thread_names` is what
+        the new ones are called, where known.
 
         Ids that name no destination are dropped rather than failing halfway through,
         which used to leave a search half-routed after a stale form was submitted.
         Returns the routes as stored.
         """
         wanted = sorted(set(destination_ids))
+        given = threads or {}
         async with self._db.transaction() as conn:
+            async with conn.execute(
+                "SELECT destination_id, thread_id, thread_name, thread_problem "
+                "FROM query_destinations WHERE query_id = ?",
+                (query_id,),
+            ) as cursor:
+                kept = {row["destination_id"]: tuple(row)[1:] for row in await cursor.fetchall()}
+            names = thread_names or {}
+            threads_now = []
+            for place in wanted:
+                old, name, problem = kept.get(place, (None, None, None))
+                new = given[place] or None if place in given else old
+                if new != old:
+                    name = problem = None
+                threads_now.append((new, names.get(place) or name, problem, query_id, place))
             await conn.execute("DELETE FROM query_destinations WHERE query_id = ?", (query_id,))
             if wanted:
                 placeholders = ",".join("?" * len(wanted))
@@ -1218,7 +1434,61 @@ class Repo:
                     "AND EXISTS (SELECT 1 FROM queries WHERE id = ?)",
                     (query_id, *wanted, query_id),
                 )
+                await conn.executemany(
+                    "UPDATE query_destinations SET thread_id = ?, thread_name = ?, "
+                    "thread_problem = ? WHERE query_id = ? AND destination_id = ?",
+                    threads_now,
+                )
         return await self.explicit_routes(query_id)
+
+    async def route_threads(self, query_id: int) -> dict[int, RouteThread]:
+        """The threads or topics a search picked, by destination id."""
+        rows = await self._db.fetch_all(
+            "SELECT destination_id, thread_id, thread_name, thread_problem "
+            "FROM query_destinations WHERE query_id = ? AND thread_id IS NOT NULL",
+            (query_id,),
+        )
+        return {
+            row["destination_id"]: RouteThread(
+                row["thread_id"], row["thread_name"], row["thread_problem"]
+            )
+            for row in rows
+        }
+
+    async def note_thread_problem(
+        self, destination_id: int, thread_id: str | None, problem: str | None
+    ) -> None:
+        """Remember why a thread of a place can't be posted to, or that it can again.
+
+        Without a `thread_id` it is about the place's own.
+        """
+        if thread_id is None:
+            await self._db.execute(
+                "UPDATE destinations SET config_json = "
+                "json_set(config_json, '$.thread_problem', ?) WHERE id = ?",
+                (problem, destination_id),
+            )
+        else:
+            await self._db.execute(
+                "UPDATE query_destinations SET thread_problem = ? "
+                "WHERE destination_id = ? AND thread_id = ?",
+                (problem, destination_id, thread_id),
+            )
+
+    async def forget_thread_problems(self, kind: str) -> None:
+        """Start over on what is wrong with threads, after something changed for all of a
+        kind of place. Whatever still is gets noted again by the next alert."""
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "UPDATE query_destinations SET thread_problem = NULL WHERE destination_id IN "
+                "(SELECT id FROM destinations WHERE kind = ?)",
+                (kind,),
+            )
+            await conn.execute(
+                "UPDATE destinations SET config_json = "
+                "json_remove(config_json, '$.thread_problem') WHERE kind = ?",
+                (kind,),
+            )
 
     async def explicit_routes(self, query_id: int) -> list[int]:
         """The destinations someone picked for a search; empty means "all of them"."""
@@ -1265,8 +1535,9 @@ class Repo:
 
     # --- Status notices --------------------------------------------------------------
 
-    async def queue_status_notice(self, message: str) -> int:
-        """Queue a status notice for every destination that asked for them.
+    async def queue_status_notice(self, message: str, *, only: int | None = None) -> int:
+        """Queue a status notice for every destination that asked for them, or for `only`
+        one that it is about.
 
         Returns how many were queued. At most STATUS_NOTICES_KEEP wait per destination:
         an hours-long outage must not leave a backlog of notices for when it ends.
@@ -1276,8 +1547,8 @@ class Repo:
             queued = await conn.execute(
                 "INSERT INTO status_notices (destination_id, message, next_attempt_at, "
                 "created_at) SELECT id, ?, ?, ? FROM destinations "
-                "WHERE active = 1 AND notify_status = 1",
-                (message, now, now),
+                "WHERE active = 1 AND CASE WHEN ? IS NULL THEN notify_status = 1 ELSE id = ? END",
+                (message, now, now, only, only),
             )
             await conn.execute(
                 "DELETE FROM status_notices WHERE id IN (SELECT id FROM (SELECT id, "
@@ -1358,6 +1629,8 @@ class Repo:
         hold_until: int | None = None,
         silent: bool = False,
         keep_raw: bool = False,
+        ai_pending: bool = False,
+        gate_until: int | None = None,
     ) -> int:
         """Store what a check decided and queue its notifications, in one transaction.
 
@@ -1372,6 +1645,10 @@ class Repo:
 
         `hold_until` queues the notifications for later (quiet hours in hold mode) and
         `silent` asks for a soundless delivery (silent mode).
+
+        `ai_pending` marks the announced listings as waiting for an AI verdict, and
+        `gate_until` holds their alerts until then for it (a search's gate mode), unless
+        quiet hours hold them longer anyway. The verdict releases them sooner (`ai_record`).
         """
         if not items and not rejected:
             return 0
@@ -1398,8 +1675,8 @@ class Repo:
             )
             await conn.executemany(
                 "INSERT OR IGNORE INTO query_items "
-                "(query_id, item_id, status, announced, first_seen_at, typical_price) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "(query_id, item_id, status, announced, first_seen_at, typical_price, ai_state) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         query.id,
@@ -1408,6 +1685,7 @@ class Repo:
                         int(item.item_id in announced_ids),
                         now,
                         _real(prices.get(item.currency or "")),
+                        "pending" if ai_pending and item in to_announce else None,
                     )
                     for item in items
                 ],
@@ -1432,7 +1710,7 @@ class Repo:
                             destination_id,
                             int(silent),
                             hold_until,
-                            hold_until or now,
+                            hold_until or gate_until or now,
                             now,
                         )
                         for item in to_announce
@@ -1536,7 +1814,8 @@ class Repo:
         }
 
     async def prune_items(self, older_than_days: int) -> int:
-        """Forget old listings, except the ones someone saved or is watching.
+        """Forget old listings, except the ones someone saved, is watching, or has an alert
+        on its way about.
 
         A search's record of what it has decided about is only forgotten below its floor,
         where the floor alone keeps a listing from being judged again. Above it, a match
@@ -1564,13 +1843,25 @@ class Repo:
                     "CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
                     (_SEQ_FLOOR_KEY, str(highest[0])),
                 )
+            # Nor one an alert still waiting to go out is about: the alert is drawn from
+            # the listing, and without it would never be sent. A listing first stored a
+            # month ago can be a new search's find today.
             cursor = await conn.execute(
                 "DELETE FROM items WHERE first_seen_at < ? "
                 "AND item_id NOT IN (SELECT item_id FROM item_marks WHERE mark = 'saved') "
-                "AND item_id NOT IN (SELECT target_id FROM watches WHERE kind = 'item')",
+                "AND item_id NOT IN (SELECT target_id FROM watches WHERE kind = 'item') "
+                "AND item_id NOT IN (SELECT item_id FROM outbox "
+                "WHERE status IN ('pending', 'sending'))",
                 (cutoff,),
             )
-            return max(cursor.rowcount, 0)
+            removed = max(cursor.rowcount, 0)
+            # Verdicts only matter while their listing might be found again, and today's
+            # count for the AI budget.
+            await conn.execute("DELETE FROM ai_verdicts WHERE created_at < ?", (cutoff,))
+            await conn.execute(
+                "DELETE FROM ai_spend_without_verdict WHERE created_at < ?", (cutoff,)
+            )
+            return removed
 
     async def recent_items(self, limit: int = 50) -> list[aiosqlite.Row]:
         return await self._db.fetch_all(
@@ -1583,10 +1874,9 @@ class Repo:
     # --- Outbox delivery -----------------------------------------------------------
 
     async def destinations_with_work(self) -> list[int]:
+        now = int(time.time())
         rows = await self._db.fetch_all(
-            "SELECT DISTINCT destination_id FROM outbox "
-            "WHERE status = 'pending' AND next_attempt_at <= ?",
-            (int(time.time()),),
+            f"SELECT DISTINCT destination_id FROM outbox o WHERE {_DUE}", {"now": now}
         )
         return [row["destination_id"] for row in rows]
 
@@ -1596,7 +1886,8 @@ class Repo:
         """Take the next few notifications for a destination.
 
         Ordered by insertion so listings arrive in the order they were found, and leased so
-        that a process killed mid-send does not strand them.
+        that a send that never came back (a process killed mid-send, a sender that hung)
+        does not strand them: once the lease runs out they are claimed again.
         """
         now = int(time.time())
         async with self._db.transaction() as conn:
@@ -1610,17 +1901,31 @@ class Repo:
                 "AS search_typical_price, sc.rating AS cached_stars, "
                 "sc.reviews AS cached_reviews, "
                 "COALESCE(i.seller_country, sc.country) AS known_seller_country, "
+                "v.verdict_json AS ai_verdict_json, orig.sent_ref AS reply_ref, "
+                "qd.thread_id AS route_thread_id, qd.thread_problem AS route_thread_problem, "
                 "i.* FROM outbox o "
                 "JOIN items i ON i.item_id = o.item_id "
                 "LEFT JOIN seller_cache sc ON sc.seller_id = i.seller_id "
                 "LEFT JOIN queries q ON q.id = o.query_id "
                 "LEFT JOIN query_items qi ON qi.query_id = o.query_id AND qi.item_id = o.item_id "
+                "LEFT JOIN ai_verdicts v ON v.id = qi.ai_verdict_id "
+                "LEFT JOIN outbox orig ON orig.id = o.reply_to "
                 "LEFT JOIN watches w ON w.id = o.watch_id "
-                "WHERE o.destination_id = ? AND o.status = 'pending' AND o.next_attempt_at <= ? "
-                "ORDER BY o.id LIMIT ?",
-                (destination_id, now, limit),
+                "LEFT JOIN query_destinations qd ON qd.query_id = o.query_id "
+                "AND qd.destination_id = o.destination_id "
+                f"WHERE o.destination_id = :destination AND {_DUE} ORDER BY o.id LIMIT :limit",
+                {"destination": destination_id, "now": now, "limit": limit},
             ) as cursor:
                 rows = list(await cursor.fetchall())
+            # One batch goes to one thread: a message cannot be in two. The rest wait for
+            # the next pass, still in the order they were found.
+            if rows:
+                thread = rows[0]["route_thread_id"]
+                cut = next(
+                    (n for n, row in enumerate(rows) if row["route_thread_id"] != thread),
+                    len(rows),
+                )
+                rows = rows[:cut]
 
             if rows:
                 await conn.executemany(
@@ -1630,24 +1935,37 @@ class Repo:
 
         return [_pending(row) for row in rows]
 
-    async def mark_sent(self, outbox_ids: list[int]) -> None:
+    async def mark_sent(self, outbox_ids: list[int], refs: Mapping[int, str] | None = None) -> None:
+        """Settle what went out, keeping what the platform called each message (`refs`)
+        so a verdict arriving later can edit it."""
         if not outbox_ids:
             return
         now = int(time.time())
+        known = refs or {}
         await self._db.execute_many(
-            "UPDATE outbox SET status = 'sent', sent_at = ?, lease_expires_at = NULL WHERE id = ?",
-            [(now, outbox_id) for outbox_id in outbox_ids],
+            "UPDATE outbox SET status = 'sent', sent_at = ?, lease_expires_at = NULL, "
+            "sent_ref = ? WHERE id = ?",
+            [(now, known.get(outbox_id), outbox_id) for outbox_id in outbox_ids],
         )
 
-    async def mark_retry(self, outbox_ids: list[int], *, delay_s: float, error: str) -> None:
-        """Put notifications back in the queue after a failure."""
+    async def set_item_photos(self, item_id: int, photo_urls: tuple[str, ...]) -> None:
+        """Keep every photo of a listing, read from its page after search showed one."""
+        await self._db.execute(
+            "UPDATE items SET photo_urls_json = ? WHERE item_id = ?",
+            (json.dumps(list(photo_urls)), item_id),
+        )
+
+    async def mark_retry(
+        self, outbox_ids: list[int], *, delay_s: float, error: str, attempted: bool = True
+    ) -> None:
+        """Put notifications back in the queue, counting a try only if one was made."""
         if not outbox_ids:
             return
         next_attempt = int(time.time() + delay_s)
         await self._db.execute_many(
-            "UPDATE outbox SET status = 'pending', attempts = attempts + 1, "
+            "UPDATE outbox SET status = 'pending', attempts = attempts + ?, "
             "next_attempt_at = ?, lease_expires_at = NULL, last_error = ? WHERE id = ?",
-            [(next_attempt, error[:500], outbox_id) for outbox_id in outbox_ids],
+            [(int(attempted), next_attempt, error[:500], outbox_id) for outbox_id in outbox_ids],
         )
 
     async def mark_failed(self, outbox_ids: list[int], error: str) -> None:
@@ -1726,6 +2044,107 @@ class Repo:
         )
         return int(value or 0)
 
+    # --- AI verdicts ----------------------------------------------------------------
+
+    async def ai_cached(self, item_id: int, wish_hash: str) -> CachedVerdict | None:
+        """The newest verdict for this listing and wish, whichever model gave it.
+
+        Two searches with the same wish ask the same question: the second gets the answer
+        for free.
+        """
+        row = await self._db.fetch_one(
+            "SELECT model, decision, verdict_json FROM ai_verdicts "
+            "WHERE item_id = ? AND wish_hash = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (item_id, wish_hash),
+        )
+        if row is None:
+            return None
+        return CachedVerdict(row["model"], row["decision"], json.loads(row["verdict_json"]))
+
+    async def ai_record(
+        self,
+        query_id: int,
+        item_id: int,
+        *,
+        wish_hash: str,
+        verdict: CachedVerdict,
+        cost_usd: float | None,
+        gate: bool,
+    ) -> int:
+        """Keep a verdict for one search's find and act on it, in one transaction with the
+        claim it races. Returns how many sent alerts it queued an edit for.
+
+        - an alert still waiting in the outbox needs nothing: it is drawn with the verdict;
+        - one already sent (or being sent) to Telegram or Discord gets an 'ai_update' that
+          edits it; the other platforms cannot edit a message;
+        - in gate mode, a held alert is released now, or dropped when the verdict is "skip".
+        """
+        now = int(time.time())
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO ai_verdicts (item_id, wish_hash, model, decision, verdict_json, "
+                "cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(item_id, wish_hash, model) DO UPDATE SET "
+                "decision = excluded.decision, verdict_json = excluded.verdict_json, "
+                "cost_usd = COALESCE(excluded.cost_usd, ai_verdicts.cost_usd)",
+                (
+                    item_id,
+                    wish_hash,
+                    verdict.model,
+                    verdict.decision,
+                    json.dumps(verdict.verdict),
+                    cost_usd,
+                    now,
+                ),
+            )
+            await conn.execute(
+                "UPDATE query_items SET ai_state = 'done', ai_verdict_id = ("
+                "SELECT id FROM ai_verdicts WHERE item_id = ? AND wish_hash = ? AND model = ?) "
+                "WHERE query_id = ? AND item_id = ?",
+                (item_id, wish_hash, verdict.model, query_id, item_id),
+            )
+            if gate:
+                await _settle_gate(conn, query_id, item_id, verdict=verdict, now=now)
+            cursor = await conn.execute(
+                "INSERT OR IGNORE INTO outbox (item_id, query_id, destination_id, kind, "
+                "reply_to, silent, next_attempt_at, created_at) "
+                "SELECT o.item_id, o.query_id, o.destination_id, 'ai_update', o.id, 1, ?, ? "
+                "FROM outbox o JOIN destinations d ON d.id = o.destination_id "
+                "WHERE o.kind = 'listing' AND o.query_id = ? AND o.item_id = ? "
+                "AND o.status IN ('sending', 'sent') AND d.kind IN ('telegram', 'discord')",
+                (now, now, query_id, item_id),
+            )
+            return max(cursor.rowcount, 0)
+
+    async def ai_failed(self, query_id: int, item_id: int, *, gate: bool) -> None:
+        """No verdict to be had (the model failed or is over budget): a held alert goes."""
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "UPDATE query_items SET ai_state = 'failed' WHERE query_id = ? AND item_id = ?",
+                (query_id, item_id),
+            )
+            if gate:
+                await _settle_gate(conn, query_id, item_id, verdict=None, now=int(time.time()))
+
+    async def ai_spent_without_verdict(self, cost_usd: float) -> None:
+        """Keep what a call that ended without a verdict (an unreadable answer) cost."""
+        await self._db.execute(
+            "INSERT INTO ai_spend_without_verdict (cost_usd, created_at) VALUES (?, ?)",
+            (cost_usd, int(time.time())),
+        )
+
+    async def ai_spent_since(self, since: int) -> tuple[int, float]:
+        """How many verdicts were asked for since a moment, and what they cost in dollars,
+        the calls that ended without one included."""
+        row = await self._db.fetch_one(
+            "SELECT (SELECT COUNT(*) FROM ai_verdicts WHERE created_at >= :since) AS n, "
+            "(SELECT COALESCE(SUM(cost_usd), 0) FROM ai_verdicts WHERE created_at >= :since) "
+            "+ (SELECT COALESCE(SUM(cost_usd), 0) FROM ai_spend_without_verdict "
+            "WHERE created_at >= :since) AS cost",
+            {"since": since},
+        )
+        return (int(row["n"]), float(row["cost"])) if row else (0, 0.0)
+
     # --- Sellers -------------------------------------------------------------------
 
     async def cached_seller(self, seller_id: int, *, max_age_s: int) -> SellerProfile | None:
@@ -1793,6 +2212,16 @@ class Repo:
             )
             for row in rows
         ]
+
+    async def excluded_everywhere(self) -> list[str]:
+        """Words left out of every search, as Settings keeps them."""
+        return _json_list(await self.get_state_value("excluded_words")) or []
+
+    async def set_excluded_everywhere(self, words: list[str]) -> list[str]:
+        """Replace the words left out of every search. Returns them as stored."""
+        cleaned = validation.parse_excluded_words(words, field="words")
+        await self.set_state_value("excluded_words", json.dumps(cleaned))
+        return cleaned
 
     async def blocked_seller_ids(self) -> set[int]:
         rows = await self._db.fetch_all("SELECT seller_id FROM blocked_sellers")
@@ -1884,12 +2313,17 @@ class Repo:
         limit: int = 60,
         offset: int = 0,
         without_blocked: bool = False,
+        order: FeedOrder = "newest",
+        min_deal_pct: int | None = None,
     ) -> list[FeedItem]:
-        """Found listings, newest first, filtered the way the dashboard's grid needs.
+        """Found listings, filtered and ordered the way the dashboard's grid needs.
 
         `mark` is 'visible' (everything not hidden, the default), 'saved', 'hidden',
         'unmarked' or 'all'. `before_seq` pages backwards from a cursor; `since` is a
         first-seen epoch. Text matches title, brand and seller, case-insensitively.
+        `order` is newest first, cheapest total first, or furthest under the typical
+        price first; `min_deal_pct` keeps only listings at least that far under it.
+        Both work over every stored find, not only the newest few hundred.
         """
         clauses = [_IN_FEED]
         params: list[Any] = []
@@ -1932,8 +2366,12 @@ class Repo:
                 "(i.seller_id IS NULL OR "
                 "i.seller_id NOT IN (SELECT seller_id FROM blocked_sellers))"
             )
+        if min_deal_pct is not None:
+            clauses.append(f"ROUND({_FEED_DEAL} * 100) >= ?")
+            params.append(min_deal_pct)
         rows = await self._db.fetch_all(
-            f"{_FEED_SELECT} WHERE {' AND '.join(clauses)} ORDER BY i.seq DESC LIMIT ? OFFSET ?",
+            f"{_FEED_SELECT} WHERE {' AND '.join(clauses)} "
+            f"ORDER BY {_FEED_ORDER[order]} LIMIT ? OFFSET ?",
             (*params, limit, offset),
         )
         return [_feed_item(row) for row in rows]
@@ -2347,7 +2785,7 @@ class Repo:
         rows = await self._db.fetch_all(
             "SELECT key, value FROM app_state WHERE key IN "
             "('timezone', 'healthcheck_url', 'update_check', 'onboarded', 'theme', "
-            "'latest_version', 'auto_update')"
+            "'latest_version', 'auto_update', 'deal_badges')"
         )
         values = {row["key"]: row["value"] for row in rows}
         return AppSettings(
@@ -2358,6 +2796,7 @@ class Repo:
             theme=values.get("theme") or "system",
             latest_version=values.get("latest_version") or None,
             auto_update=values.get("auto_update") == "1",
+            deal_badges=values.get("deal_badges") != "0",
         )
 
     async def set_timezone(self, name: str) -> None:
@@ -2374,6 +2813,9 @@ class Repo:
 
     async def set_update_check(self, enabled: bool) -> None:
         await self.set_state_value("update_check", "1" if enabled else "0")
+
+    async def set_deal_badges(self, enabled: bool) -> None:
+        await self.set_state_value("deal_badges", "1" if enabled else "0")
 
     async def set_auto_update(self, enabled: bool) -> None:
         await self.set_state_value("auto_update", "1" if enabled else "0")

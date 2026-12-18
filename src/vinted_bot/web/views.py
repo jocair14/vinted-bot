@@ -17,9 +17,10 @@ from zoneinfo import ZoneInfo
 
 from vinted_bot.db.repo import Destination, FeedItem, Query, RejectionRecord
 from vinted_bot.deals import STEAL_PCT
-from vinted_bot.deliver import ntfy
+from vinted_bot.deliver import contents, ntfy
 from vinted_bot.deliver.dispatcher import awaiting_pairing
-from vinted_bot.engine.health import SearchHealth
+from vinted_bot.engine.health import INVALID_SEARCH, SearchHealth
+from vinted_bot.vinted.models import Item
 
 # The seven search colours the design validated for telling series apart, light theme
 # values. A stored colour that matches one is drawn through its CSS token, so it shifts
@@ -119,6 +120,7 @@ REJECTION_WORDS: dict[str, tuple[str, str]] = {
     "few_reviews": ("Seller has few reviews", "user-x"),
     "low_rating": ("Seller rating too low", "star"),
     "unrated_seller": ("Brand-new seller", "user-x"),
+    "business_seller": ("Business seller", "store"),
     "seller_unknown": ("Couldn't check the seller yet", "hourglass"),
     "not_a_deal": ("Not cheap enough to be a deal", "trending-down"),
     "quiet_hours": ("Quiet hours", "clock"),
@@ -126,6 +128,14 @@ REJECTION_WORDS: dict[str, tuple[str, str]] = {
     "muted": ("Search was muted", "bell-off"),
     "too_old": ("Already old when it showed up", "clock"),
     "no_exchange_rate": ("Couldn't convert its price", "badge-percent"),
+    "ai_skip": ("The AI said it isn't a match", "sparkles"),
+}
+
+# The AI chip on a find: its words and badge colour per decision.
+AI_CHIPS = {
+    "alert": ("AI: match", "ok"),
+    "maybe": ("AI: maybe", "warn"),
+    "skip": ("AI: no match", "bad"),
 }
 
 
@@ -226,8 +236,6 @@ def search_chip(query_id: int | None, name: str | None, color: str | None) -> di
 def item_view(entry: FeedItem, now: int) -> dict[str, Any]:
     """A listing card. Only id, title, prices, link, age and search are always there."""
     item = entry.item
-    show_brand = item.brand if item.brand and item.brand.lower() not in item.title.lower() else None
-    meta = " · ".join(part for part in (show_brand, item.size, item.condition) if part)
     deal = entry.deal_pct
     total = item.total_price if item.total_price is not None else item.price
     stars = round(item.seller_rating * 5, 1) if item.seller_rating is not None else None
@@ -235,16 +243,11 @@ def item_view(entry: FeedItem, now: int) -> dict[str, Any]:
     if entry.query_id is None and item.seller_login:
         name = f"Followed seller {item.seller_login}"
     return {
+        **offer_view(item),
         "id": item.item_id,
         "seq": entry.seq,
-        "url": item.url,
-        "title": item.title,
-        "photo": item.photo_url,
         "dominant": None,
-        "price": money(item.price, item.currency),
-        "total": money(total, item.currency),
         "total_num": float(total) if total is not None else None,
-        "meta": meta,
         "deal_pct": deal if deal is not None and deal >= DEAL_BADGE_MIN_PCT else None,
         "typical": money(entry.typical_price, item.currency) if entry.typical_price else None,
         "rating": stars,
@@ -256,8 +259,48 @@ def item_view(entry: FeedItem, now: int) -> dict[str, Any]:
         "search": search_chip(entry.query_id, name, entry.query_color),
         "seller": item.seller_login,
         "seller_id": item.seller_id,
+        "ai": _ai_chip(entry),
+    }
+
+
+def _meta(item: Item) -> str:
+    """Brand, size and condition, as far as known; a brand already in the title is left out."""
+    show_brand = item.brand if item.brand and item.brand.lower() not in item.title.lower() else None
+    return " · ".join(part for part in (show_brand, item.size, item.condition) if part)
+
+
+def offer_view(item: Item) -> dict[str, Any]:
+    """What a card shows of any listing. One only seen on Vinted has nothing more; a
+    stored find adds its actions (`item_view`)."""
+    total = item.total_price if item.total_price is not None else item.price
+    return {
+        "url": item.url,
+        "title": item.title,
+        "photo": item.photo_url,
+        "price": money(item.price, item.currency),
+        "total": money(total, item.currency),
+        "meta": _meta(item),
         "tld": item.tld,
     }
+
+
+def removed_view(removed: list[tuple[str, int]]) -> list[dict[str, Any]]:
+    """What each rule left out of a page of listings, in words."""
+    return [
+        {
+            "label": REJECTION_WORDS.get(reason, (reason, "x"))[0],
+            "icon": REJECTION_WORDS.get(reason, (reason, "x"))[1],
+            "removed": count,
+        }
+        for reason, count in removed
+    ]
+
+
+def _ai_chip(entry: FeedItem) -> dict[str, str] | None:
+    if entry.ai_decision not in AI_CHIPS:
+        return None
+    label, tone = AI_CHIPS[entry.ai_decision]
+    return {"label": label, "tone": tone, "summary": entry.ai_summary or ""}
 
 
 # --- Searches ----------------------------------------------------------------------
@@ -319,6 +362,13 @@ _PAUSED = "Paused by you. No checks and no alerts until you resume."
 
 def _held_status(query: Query, health: SearchHealth | None, now: int) -> Status | None:
     """Paused, muted, or not checked yet: states the person caused or just started."""
+    if query.paused and health is not None and health.last_status == INVALID_SEARCH:
+        return Status(
+            "stuck",
+            "Paused: Vinted refused it",
+            "Vinted kept refusing this search's filters, so we paused it. Edit the search, "
+            "then resume it.",
+        )
     if query.paused:
         return Status(
             "paused", "Paused", "Paused by you. No checks and no alerts until you resume."
@@ -421,6 +471,8 @@ def _seller_words(query: Query) -> list[str]:
         words.append(f"seller with {query.seller_min_reviews}+ reviews")
     if query.skip_unrated_sellers:
         words.append("no brand-new sellers")
+    if query.skip_business_sellers:
+        words.append("no business sellers")
     if query.countries:
         words.append("seller in " + ", ".join(query.countries))
     return words
@@ -529,9 +581,7 @@ def destination_label(destination: Destination) -> str:
     config = destination.config
     match destination.kind:
         case "telegram":
-            if not config.get("chat_id"):
-                return "Waiting for you to connect a chat"
-            return f"Chat {config.get('chat_id')}"
+            return _telegram_label(config)
         case "ntfy":
             topic = str(config.get("topic") or config.get("url") or "").rstrip("/")
             return f"Topic: {topic.rpartition('/')[2]}"
@@ -546,12 +596,37 @@ def destination_label(destination: Destination) -> str:
             return "Discord channel"
 
 
+_CHAT_KINDS = {
+    "private": "Private chat",
+    "group": "Group",
+    "supergroup": "Group",
+    "channel": "Channel",
+}
+
+
+def _telegram_label(config: dict[str, Any]) -> str:
+    """Which chat: "Group: Family group, topic Deals", "Private chat: Stepan".
+
+    A place connected before chat names were kept shows its number until the bot next
+    starts and asks Telegram for the name.
+    """
+    chat_id = config.get("chat_id")
+    if not chat_id:
+        return "Waiting for you to connect a chat"
+    kind = _CHAT_KINDS.get(str(config.get("chat_type") or ""), "Chat")
+    title = config.get("chat_title")
+    label = f"{kind}: {title}" if title else f"{kind} {chat_id}"
+    topic = config.get("topic_title") or config.get("thread_id") or config.get("message_thread_id")
+    return f"{label}, topic {topic}" if topic else label
+
+
 def destination_view(
     destination: Destination,
     *,
     sent: int,
     failed: int,
     searches: list[dict[str, Any]],
+    closed: dict[str, list[str]] | None = None,
     last_test: dict[str, Any] | None = None,
     telegram_ready: bool = True,
     tz: ZoneInfo | None = None,
@@ -559,6 +634,7 @@ def destination_view(
     """A destination's card. Green only when something actually arrived through it.
 
     `last_test` is the latest "Send a test" result ({"ok", "at", "message"}), and
+    `closed` says whose alerts can't reach the thread picked for them, by what is wrong.
     `telegram_ready` whether the bot token is set, without which Telegram cannot send.
     """
     config = destination.config
@@ -580,6 +656,7 @@ def destination_view(
         "status_label": status_label,
         "detail": detail,
         "searches": searches,
+        "closed": closed or {},
         # A Telegram place still waiting for its chat has nowhere to send a test to.
         "can_test": not awaiting_pairing(destination),
         "notify_status": destination.notify_status,
@@ -593,14 +670,43 @@ def destination_view(
             "priority": str(config.get("priority") or "3"),
             "legacy_pct": "" if "tiers" in config else config.get("min_deal_pct") or "",
             "watch_alerts": config.get("watch_alerts", True) is not False,
-            "thread_id": str(config.get("thread_id") or ""),
+            "thread_id": str(config.get("thread_id") or config.get("message_thread_id") or ""),
+            # Only a group can have topics; private chats and unpaired places cannot.
+            "has_topics": str(config.get("chat_id") or "").startswith("-"),
             "username": str(config.get("username") or ""),
             "avatar_url": str(config.get("avatar_url") or ""),
             "server": ntfy_server(config),
             "token_set": bool(config.get("token")),
             "headers": sorted(headers) if isinstance(headers, dict) else [],
         },
+        "parts": _parts(destination),
     }
+
+
+_PART_GROUPS = {
+    "listing": "In the alert",
+    "details": "Read from Vinted for each alert",
+    "buttons": "Buttons",
+}
+
+
+def _parts(destination: Destination) -> list[dict[str, Any]]:
+    """What this place's alerts can show, by group, each ticked if it shows it now."""
+    shown = contents.shown(destination.config)
+    parts = contents.parts_for(destination.kind)
+    return [
+        {
+            "title": title,
+            "key": group,
+            "parts": [
+                {"key": p.key, "label": p.label, "help": p.help, "on": p.key in shown}
+                for p in parts
+                if p.group == group
+            ],
+        }
+        for group, title in _PART_GROUPS.items()
+        if any(p.group == group for p in parts)
+    ]
 
 
 def ntfy_server(config: dict[str, Any]) -> str:
@@ -638,7 +744,7 @@ def _destination_state(
         )
     if last_test and not last_test.get("ok"):
         reason = str(last_test.get("message") or "").strip()
-        return "failing", "Last test failed", f"The test{tested_at} didn't arrive. {reason}".strip()
+        return "failing", "Last test failed", f"The test{tested_at} didn't work. {reason}".strip()
     if sent:
         return "ok", "Working", f"{sent:,} {'alert' if sent == 1 else 'alerts'} sent so far."
     if last_test and last_test.get("ok"):

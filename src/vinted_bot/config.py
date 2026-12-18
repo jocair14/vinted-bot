@@ -39,7 +39,7 @@ def in_container() -> bool:
 
 # Settings the dashboard has its own controls for. Unset, the dashboard decides; set, the
 # environment wins and the dashboard says so (see managed.py).
-DASHBOARD_MANAGED = frozenset({"telegram_bot_token", "web_auth_token", "web_host"})
+DASHBOARD_MANAGED = frozenset({"telegram_bot_token", "web_auth_token", "web_host", "telemetry"})
 
 # Where 1.x kept the database, relative to wherever the app was started.
 LEGACY_DB_PATH = Path("./data/app.db")
@@ -90,7 +90,6 @@ INSTALLER_KEYS = frozenset(
     {
         "VINTED_BOT_ALLOW_ROOT",
         "VINTED_BOT_AUTOSTART",
-        "VINTED_BOT_KEEP_AWAKE",
         "VINTED_BOT_NO_BROWSER",
         "VINTED_BOT_PACKAGE",
         "VINTED_BOT_DATA_DIR",
@@ -169,9 +168,10 @@ class Settings(BaseSettings):
     max_searches_per_s: float = Field(
         default=8.0,
         gt=0,
-        description="At most this many searches leave this computer per second, all searches "
-        "together; any more wait their turn. Vinted answered 12 a second from one address "
-        "without complaint and started refusing at 20.",
+        description="At most this many requests to Vinted leave this computer per second: "
+        "searches, seller profiles, listing pages and everything else together. Any more "
+        "wait their turn. Vinted answered 12 searches a second from one address without "
+        "complaint and started refusing at 20.",
     )
     request_timeout_s: float = Field(
         default=15.0, gt=0, description="Seconds to wait for Vinted before giving up on a request."
@@ -206,7 +206,7 @@ class Settings(BaseSettings):
         description="Consecutive checks with no newer listing before a search is called stale.",
     )
     watchdog_action: Literal["warn", "rotate"] = Field(
-        default="rotate",
+        default="warn",
         description="What to do about a stale search: log a warning, or also force a new session.",
     )
 
@@ -230,6 +230,13 @@ class Settings(BaseSettings):
         "systemd unit and the Windows launcher) to say that something starts the app again "
         "when it exits. With it, an update from the dashboard restarts the app into the new "
         "version by itself; without it, the dashboard says how to restart.",
+    )
+
+    # --- Usage statistics ----------------------------------------------------------
+    telemetry: bool = Field(
+        default=True,
+        description="Send usage statistics and error reports (docs/telemetry.md). Unset, "
+        "the switch in the dashboard's settings decides; set, it wins over the switch.",
     )
 
     # --- Development ---------------------------------------------------------------
@@ -259,7 +266,7 @@ class Settings(BaseSettings):
     web_public_url: str | None = Field(
         default=None,
         description="The address the dashboard is reachable at from wherever you read your "
-        "alerts — set it when the dashboard sits behind a reverse proxy or a tunnel. It "
+        "alerts. Set it when the dashboard sits behind a reverse proxy or a tunnel. It "
         "becomes the Dashboard link in Discord messages. Unset, that link points at "
         "http://<web_host>:<web_port>.",
     )

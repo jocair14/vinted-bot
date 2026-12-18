@@ -8,11 +8,9 @@ the app factory fills it once and nothing registers itself into it.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
-import ipaddress
 import json
-import socket
+import sys
 import time
 from dataclasses import dataclass, field
 from functools import cache
@@ -23,14 +21,17 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from vinted_bot import __version__
-from vinted_bot.config import Settings
+from vinted_bot import __version__, control, network
+from vinted_bot.ai.hub import AiHub
+from vinted_bot.ai.openrouter_oauth import PendingAuth
+from vinted_bot.config import Settings, in_container
 from vinted_bot.db.repo import Repo
-from vinted_bot.engine import health, updates, wakeups
+from vinted_bot.engine import awake, health, updates
 from vinted_bot.engine.self_update import InstallKind, Phase, Updater
+from vinted_bot.engine.validation import InvalidInputError
 from vinted_bot.vinted.client import VintedClient
 from vinted_bot.vinted.taxonomy import Taxonomy
 from vinted_bot.web import security, support, views
@@ -72,6 +73,10 @@ class WebContext:
     # failed, if it did.
     listening_on: str | None = None
     listen_error: str | None = None
+    # The AI connection: the running app's, or one loaded when the dashboard starts.
+    ai: AiHub | None = None
+    # OpenRouter sign-ins started here and not finished yet, by their state.
+    ai_flows: dict[str, PendingAuth] = field(default_factory=dict)
 
 
 def ctx(request: Request) -> WebContext:
@@ -87,6 +92,7 @@ ROUTES = {
     "search_new": "/searches/new",
     "search_edit": "/searches/{id}/edit",
     "search_detail": "/searches/{id}",
+    "search_available": "/searches/{id}/available",
     "watchlist": "/watchlist",
     "alerts": "/alerts",
     "stats": "/stats",
@@ -118,7 +124,13 @@ def static(path: str) -> str:
 TEMPLATES = Jinja2Templates(directory=str(HERE / "templates"))
 TEMPLATES.env.trim_blocks = True
 TEMPLATES.env.lstrip_blocks = True
-TEMPLATES.env.globals.update(url=url, static=static, money=views.money, support_links=support.links)
+TEMPLATES.env.globals.update(
+    url=url,
+    static=static,
+    money=views.money,
+    support_links=support.links,
+    min_password=security.MIN_PASSWORD_LENGTH,
+)
 TEMPLATES.env.filters["tojson_attr"] = json.dumps
 
 
@@ -188,6 +200,7 @@ async def shell(context: WebContext, snapshot: health.Snapshot | None = None) ->
         "blocked": blocked,
         "new_version": update,
         "theme": prefs.theme,
+        "deal_badges": prefs.deal_badges,
         "auth": access.password,
         "exposed": context.settings.web_enabled and access.exposed_without_password,
         "new_count": 0,
@@ -249,6 +262,31 @@ async def render(
     return response
 
 
+def wants_page(request: Request) -> bool:
+    """Whether a browser posted a form itself (no JavaScript) and so expects a page back,
+    rather than the page's script, which asks for JSON."""
+    accept = request.headers.get("accept", "")
+    return "text/html" in accept and "application/json" not in accept
+
+
+def form_answer(
+    request: Request,
+    back: str,
+    *,
+    error: InvalidInputError | None = None,
+    done: str | None = None,
+    **extra: Any,
+) -> Response:
+    """The answer to a form the page's script normally sends: JSON for the script, or,
+    for a plain post (no JavaScript), back to the page with the outcome shown once,
+    instead of a page of raw JSON."""
+    if wants_page(request):
+        return redirect(back, error.message if error is not None else done)
+    if error is not None:
+        return JSONResponse({"ok": False, "field": error.field, "error": error.message}, 400)
+    return JSONResponse({"ok": True, **extra})
+
+
 def redirect(target: str, flash: str | None = None) -> RedirectResponse:
     """Redirect after a change, carrying a confirmation the next page shows once."""
     response = RedirectResponse(target, status_code=303)
@@ -258,44 +296,6 @@ def redirect(target: str, flash: str | None = None) -> RedirectResponse:
             FLASH_COOKIE, quote(flash, safe=""), max_age=30, samesite="lax", httponly=True
         )
     return response
-
-
-# Where the probes below pretend to send: "the internet" (the default route) for the home
-# network, and Tailscale's own resolver for its network when it runs.
-_PROBES = (wakeups.INTERNET, "100.100.100.100")
-
-
-def lan_addresses() -> list[str]:
-    """This computer's private IPv4 addresses a phone can open the dashboard at.
-
-    Asking the OS which interface it would send through (wakeups.local_address, which
-    sends nothing) gives the address that matters: once towards the internet, for the
-    home network, and once towards Tailscale's resolver, which only routes somewhere of
-    its own while Tailscale runs. Only when neither helps, as on a computer with no route
-    out, are the addresses its own name resolves to tried: that list also holds virtual
-    machines' and containers' networks, which a phone can't reach.
-
-    Only private addresses (security.is_local_address) are offered. Some networks
-    (universities, offices) give every computer a public one, and offering that would
-    send people to an address the dashboard refuses anyway, as it should: it would be
-    on the internet.
-    """
-    found = [address for target in _PROBES if (address := wakeups.local_address(target))]
-    if not _usable(found):
-        with contextlib.suppress(OSError):
-            for *_, sockaddr in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                found.append(str(sockaddr[0]))
-    return _usable(found)
-
-
-def _usable(addresses: list[str]) -> list[str]:
-    usable: list[str] = []
-    for address in addresses:
-        ip = ipaddress.ip_address(address)
-        unusable = ip.is_loopback or ip.is_link_local or ip.is_unspecified
-        if not unusable and security.is_local_address(address) and address not in usable:
-            usable.append(address)
-    return usable
 
 
 def phone_addresses(settings: Settings, access: security.Access) -> list[str]:
@@ -309,4 +309,20 @@ def phone_addresses(settings: Settings, access: security.Access) -> list[str]:
         return [settings.web_public_url.rstrip("/")]
     if access.loopback or access.container:
         return []
-    return [f"http://{address}:{settings.web_port}" for address in lan_addresses()]
+    return [f"http://{address}:{settings.web_port}" for address in network.lan_addresses()]
+
+
+async def machine_switches(context: WebContext) -> dict[str, Any]:
+    """The two choices about this computer that the installers used to ask in the
+    terminal: starting at login, and keeping a Mac awake. None hides a switch where it
+    doesn't apply (no installer service, not a Mac, a container)."""
+    settings = context.settings
+    login = await asyncio.to_thread(control.starts_at_login, settings)
+    keep_awake = None
+    if awake.available() and not in_container():
+        keep_awake = await awake.wanted(context.repo, settings)
+    return {
+        "login": login,
+        "login_word": "sign in" if sys.platform == "win32" else "log in",
+        "keep_awake": keep_awake,
+    }

@@ -2,7 +2,8 @@
 
 A webhook is the whole integration: paste a URL, get notifications. No bot to invite, no
 gateway connection to keep alive, and when someone deletes the webhook we get a clean 404
-instead of a bot that silently stops working.
+instead of a bot that silently stops working. Only searches that post to other channels
+than the webhook's need a bot (discord_bot.py); it sends the same messages.
 
 Listings go out as Components V2 cards, laid out for a phone: an accent bar in the
 search's colour (green for a deal), then one line with the total price, the deal badge,
@@ -28,6 +29,7 @@ whole address blocked — so a webhook that answers 404 is switched off rather t
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,7 +42,9 @@ import httpx
 
 from vinted_bot.db.repo import PendingNotification
 from vinted_bot.deals import Tier
+from vinted_bot.deliver import contents, discord_bot
 from vinted_bot.deliver.base import SenderConfigError, SendResult, parse_tiers, require
+from vinted_bot.deliver.enrich import Enrich, fill, wants_for
 from vinted_bot.deliver.ratelimit import TokenBucket
 from vinted_bot.deliver.render import BOT_NAME, ICON_URL, STATUS_COLOUR, ListingView, view
 from vinted_bot.log import get_logger
@@ -145,6 +149,9 @@ class Message:
 
     payload: dict[str, Any]
     outbox_ids: list[int]
+    # A message about one listing, which an AI verdict arriving later can redraw. Digests
+    # and stacks are about several and stay as they were sent.
+    editable: bool = False
 
 
 def _parse_mention(raw: Any) -> tuple[str | None, dict[str, list[str]] | None]:
@@ -220,17 +227,15 @@ def _button(label: str, url: str) -> dict[str, Any]:
 
 
 def _buttons(listing: ListingView) -> dict[str, Any]:
-    """Buy, message, open, and the dashboard, or eBay's sold prices when the dashboard
+    """Open, message, and the dashboard, or eBay's sold prices when the dashboard
     cannot be opened from a phone."""
     labels = listing.labels
-    buttons = []
-    if listing.can_buy:
-        buttons.append(_button(labels.buy, listing.buy_url))
+    buttons = [_button(labels.open, listing.url)]
+    if listing.can_message:
         buttons.append(_button(labels.message, listing.message_url))
-    buttons.append(_button(labels.open, listing.url))
     if listing.dashboard_url:
         buttons.append(_button(labels.dashboard, listing.search_url or listing.dashboard_url))
-    else:
+    elif listing.shows("price_check"):
         buttons.append(_button(labels.price_check, listing.price_check_url))
     return {"type": ACTION_ROW, "components": buttons}
 
@@ -274,12 +279,26 @@ def _seller_line(listing: ListingView) -> str | None:
     return " · ".join(parts) or None
 
 
+def _where(listing: ListingView, *, link_search: bool = True) -> list[str]:
+    """Which site, when it was found and which search, as far as the place shows them."""
+    parts = []
+    if listing.shows("found"):
+        parts += [f"{listing.flag} {listing.site}".strip(), _when(listing)]
+    if listing.shows("search"):
+        search = escape(listing.search_name)
+        if link_search and listing.search_url:
+            search = f"[{search}]({_link(listing.search_url)})"
+        parts.append(search)
+    return parts
+
+
+def _description(listing: ListingView) -> str | None:
+    """The start of the seller's description, as a quote."""
+    return f"> {escape(listing.description)}" if listing.description else None
+
+
 def _small_print(listing: ListingView) -> str:
     """Everything under the buttons, as subtext: the price basis, the facts, where from."""
-    search = escape(listing.search_name)
-    if listing.search_url:
-        search = f"[{search}]({_link(listing.search_url)})"
-    site = f"{listing.flag} {listing.site}".strip()
     lines = [
         listing.price_note,
         " · ".join(
@@ -290,14 +309,26 @@ def _small_print(listing: ListingView) -> str:
             )
             if part
         ),
-        f"{site} · {_when(listing)} · {search}",
+        " · ".join(_where(listing)),
     ]
     return "\n".join(f"-# {line}" for line in lines if line)
+
+
+def _ai_text(listing: ListingView) -> str | None:
+    """The AI's verdict in bold, and its red flag as subtext; None without a verdict."""
+    lines = []
+    if listing.ai_line:
+        lines.append(f"**{escape(listing.ai_line)}**")
+    if listing.ai_warning:
+        lines.append(f"-# {escape(listing.ai_warning)}")
+    return "\n".join(lines) or None
 
 
 def card(listing: ListingView, *, photos: int = GALLERY_PHOTOS) -> dict[str, Any]:
     """The full listing card: one container, built from top to bottom."""
     children: list[dict[str, Any]] = [_text(first_line(listing))]
+    if ai := _ai_text(listing):
+        children.append(_text(ai))
     if listing.photos:
         shown = listing.photos[:photos] if len(listing.photos) > 1 else listing.photos[:1]
         children.append(
@@ -309,7 +340,10 @@ def card(listing: ListingView, *, photos: int = GALLERY_PHOTOS) -> dict[str, Any
             }
         )
     children.append(_buttons(listing))
-    children.append(_text(_small_print(listing)))
+    if description := _description(listing):
+        children.append(_text(description))
+    if small_print := _small_print(listing):
+        children.append(_text(small_print))
     return {"type": CONTAINER, "accent_color": listing.accent, "components": children}
 
 
@@ -320,18 +354,14 @@ def _row_text(listing: ListingView, *, link_title: bool) -> str:
         listing.rating,
         f"♥ {listing.favourites}" if listing.favourites else None,
     ]
-    third = [
-        f"{listing.flag} {listing.site}".strip(),
-        _when(listing),
-        escape(listing.search_name),
-    ]
-    if link_title and listing.can_buy:
-        third.append(f"[{listing.labels.buy}]({_link(listing.buy_url)})")
+    third = _where(listing, link_search=False)
+    if link_title and listing.can_message:
         third.append(f"[{listing.labels.message}]({_link(listing.message_url)})")
     lines = [
         first_line(listing, link_title=link_title),
+        _ai_text(listing),
         " · ".join(part for part in second if part),
-        f"-# {' · '.join(part for part in third if part)}",
+        f"-# {' · '.join(part for part in third if part)}" if third else None,
     ]
     return "\n".join(line for line in lines if line)
 
@@ -421,7 +451,11 @@ def _prefix_first_text(component: dict[str, Any], prefix: str) -> tuple[dict[str
 
 
 def _v2_message(
-    containers: list[dict[str, Any]], listings: list[ListingView], options: DiscordOptions
+    containers: list[dict[str, Any]],
+    listings: list[ListingView],
+    options: DiscordOptions,
+    *,
+    digest: bool = False,
 ) -> Message:
     silent = options.silent or all(listing.silent for listing in listings)
     ping = options.pings_for(listings)
@@ -432,7 +466,11 @@ def _v2_message(
         components[0], _ = _prefix_first_text(components[0], options.mention)
     flags = IS_COMPONENTS_V2 | (SUPPRESS_NOTIFICATIONS if silent else 0)
     payload = _envelope(options, ping=ping) | {"flags": flags, "components": components}
-    return Message(payload, [listing.outbox_id for listing in listings])
+    return Message(
+        payload,
+        [listing.outbox_id for listing in listings],
+        editable=len(listings) == 1 and not digest,
+    )
 
 
 def _fits(containers: list[dict[str, Any]], options: DiscordOptions) -> bool:
@@ -470,7 +508,7 @@ def v2_messages(listings: list[ListingView], options: DiscordOptions) -> list[Me
 
 def _digests(listings: list[ListingView], options: DiscordOptions) -> list[Message]:
     return [
-        _v2_message([digest(chunk)], chunk, options)
+        _v2_message([digest(chunk)], chunk, options, digest=True)
         for chunk in (
             listings[start : start + DIGEST_BATCH]
             for start in range(0, len(listings), DIGEST_BATCH)
@@ -503,16 +541,17 @@ def _embed_fields(listing: ListingView) -> list[dict[str, Any]]:
         if listing.rating:
             seller += f"\n{listing.rating}"
         fields.append({"name": labels.seller, "value": seller[:1024], "inline": True})
-    fields.append(
-        {"name": "Vinted", "value": f"{listing.flag} {listing.site}".strip(), "inline": True}
-    )
-    fields.append(
-        {
-            "name": listing.time_label.capitalize(),
-            "value": f"<t:{listing.listed_at}:R>",
-            "inline": True,
-        }
-    )
+    if listing.shows("found"):
+        fields.append(
+            {"name": "Vinted", "value": f"{listing.flag} {listing.site}".strip(), "inline": True}
+        )
+        fields.append(
+            {
+                "name": listing.time_label.capitalize(),
+                "value": f"<t:{listing.listed_at}:R>",
+                "inline": True,
+            }
+        )
     return fields
 
 
@@ -524,11 +563,13 @@ def _embed_card(listing: ListingView, options: DiscordOptions) -> list[dict[str,
     embeds share the listing's URL on purpose: clients merge same-URL images into the
     first embed. Only the first carries a title, so no listing ever disappears.
     """
+    author = (
+        f"{listing.headline} · {listing.search_name}"
+        if listing.shows("search")
+        else listing.headline
+    )
     embed: dict[str, Any] = {
-        "author": {
-            "name": f"{listing.headline} · {listing.search_name}"[:256],
-            "icon_url": options.avatar_url,
-        },
+        "author": {"name": author[:256], "icon_url": options.avatar_url},
         "title": listing.title[:256],
         "url": listing.url,
         "color": listing.accent,
@@ -538,8 +579,13 @@ def _embed_card(listing: ListingView, options: DiscordOptions) -> list[dict[str,
     }
     if listing.search_url:
         embed["author"]["url"] = listing.search_url
-    if listing.price_note:
-        embed["description"] = f"-# {listing.price_note}"
+    description = [
+        _ai_text(listing),
+        _description(listing),
+        f"-# {listing.price_note}" if listing.price_note else None,
+    ]
+    if any(description):
+        embed["description"] = "\n".join(line for line in description if line)[:4096]
     if listing.photos:
         embed["image"] = {"url": listing.photos[0]}
     extras = [
@@ -557,17 +603,20 @@ def _embed_row(listing: ListingView) -> dict[str, Any]:
             p
             for p in (
                 listing.rating,
-                f"{listing.flag} {listing.site}".strip(),
-                f"{listing.time_label} <t:{listing.listed_at}:R>",
+                *(
+                    (
+                        f"{listing.flag} {listing.site}".strip(),
+                        f"{listing.time_label} <t:{listing.listed_at}:R>",
+                    )
+                    if listing.shows("found")
+                    else ()
+                ),
             )
             if p
         )
     )
-    if listing.can_buy:
-        lines.append(
-            f"[{listing.labels.buy}]({_link(listing.buy_url)}) · "
-            f"[{listing.labels.message}]({_link(listing.message_url)})"
-        )
+    if listing.can_message:
+        lines.append(f"[{listing.labels.message}]({_link(listing.message_url)})")
     if listing.summary:
         lines.append(f"**{' · '.join(listing.summary)}**")
     title = f"{listing.price} · {listing.title}" if listing.price else listing.title
@@ -610,6 +659,7 @@ def classic_messages(listings: list[ListingView], options: DiscordOptions) -> li
                 _classic_payload([listing], options, first_line(listing))
                 | {"embeds": _embed_card(listing, options), "components": [_buttons(listing)]},
                 [listing.outbox_id],
+                editable=True,
             )
             for listing in listings
         ]
@@ -634,8 +684,25 @@ def status_classic(message: str, options: DiscordOptions) -> dict[str, Any]:
 # --- Sending --------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class Route:
+    """How a message gets where it goes: through the webhook to its channel or one of its
+    threads, or through the bot to any channel or thread that let the bot in."""
+
+    channel: str | None = None
+    by_bot: bool = False
+
+    def closed(self, response: httpx.Response) -> str | None:
+        """Why this channel cannot be posted to, if that is what Discord is saying. The
+        webhook or the message being wrong is something else."""
+        if self.by_bot:
+            return discord_bot.problem(response) if discord_bot.refused(response) else None
+        return discord_bot.thread_problem(response) if self.channel else None
+
+
 class DiscordSender:
-    """Posts listings to one Discord webhook."""
+    """Posts listings through one Discord webhook, and through the bot for searches with a
+    channel of their own."""
 
     kind = "discord"
 
@@ -646,14 +713,23 @@ class DiscordSender:
         dashboard_url: str | None = None,
         client: httpx.AsyncClient | None = None,
         bucket: TokenBucket | None = None,
+        enrich: Enrich | None = None,
+        bot_token: str | None = None,
     ) -> None:
         # Destinations made before 2.0 store the address as webhook_url.
         key = "webhook_url" if config.get("webhook_url") else "url"
         self._url = require(config, key, self.kind)
-        self._params = {"with_components": "true"}
-        if thread_id := config.get("thread_id"):
-            self._params["thread_id"] = str(thread_id)
+        self._thread_id = str(config["thread_id"]) if config.get("thread_id") else None
+        self._bot_token = bot_token
+        # Channels that turned out to need the bot.
+        self._beyond_webhook: set[str] = set()
+        # Discord bans an address that keeps trying a token it refused. A new token makes a
+        # new sender (Dispatcher._sender_for), which starts over.
+        self._bot_refused = False
         self._options = DiscordOptions.from_config(config)
+        self._shown = contents.shown(config)
+        self._wants = wants_for(config)
+        self._enrich = enrich
         self._v2 = self._options.style != "classic"
         self._dashboard_url = dashboard_url
         self._client = client or httpx.AsyncClient(timeout=20.0)
@@ -667,29 +743,58 @@ class DiscordSender:
     async def send(self, batch: list[PendingNotification]) -> SendResult:
         if not batch:
             return SendResult.ok([])
-        listings = [view(n, dashboard_url=self._dashboard_url) for n in batch]
-        if not self._v2:
-            result, _ = await self._send_all(classic_messages(listings, self._options))
-            return result
+        if len(batch) <= CARD_BATCH:
+            # Cards show what the place asked for; a digest's rows have no room for it.
+            batch = [await fill(self._enrich, self._wants, n) for n in batch]
+        listings = [view(n, dashboard_url=self._dashboard_url, shown=self._shown) for n in batch]
+        # The dispatcher hands over one thread's alerts at a time (Repo.claim_batch).
+        return await self._send_to(listings, self._routes(batch[0].thread_id))
 
-        result, rejected = await self._send_all(v2_messages(listings, self._options))
-        if not rejected:
-            return result
+    def _routes(self, channel: str | None) -> list[Route]:
+        """The ways to get a message out, best first: to the channel or thread its search
+        picked, to the place's own thread, and to the webhook's channel. A find is worth
+        little by the time someone has fixed a channel, so a closed one is passed over.
 
-        self._v2 = False
-        log.warning("discord.components_rejected", error=result.error, fallback="embeds")
+        The webhook goes before the bot. It shows the place's own name and picture, and
+        its threads keep working when the bot doesn't.
+        """
+        routes = []
+        for target in dict.fromkeys((channel, self._thread_id)):
+            if target and target not in self._beyond_webhook:
+                routes.append(Route(target))
+            if target and self._bot_token:
+                routes.append(Route(target, by_bot=True))
+        return [*routes, Route()]
+
+    async def _send_to(self, listings: list[ListingView], routes: list[Route]) -> SendResult:
+        """Send in the style this place uses, along the first route that is open."""
+        route, *others = routes
+        messages = v2_messages if self._v2 else classic_messages
+        result, rejected = await self._send_all(messages(listings, self._options), route)
+        passed_over = None
+        if rejected:
+            self._v2 = False
+            log.warning("discord.components_rejected", error=result.error, fallback="embeds")
+        elif result.thread_problem:
+            routes = others
+            if others[0].channel != route.channel:
+                passed_over = result.thread_problem
+                log.warning("discord.channel_closed", channel=route.channel, error=result.error)
+        else:
+            if route.by_bot and route.channel and result.delivered:
+                # The bot is what reaches this one; no need to ask the webhook every time.
+                self._beyond_webhook.add(route.channel)
+            return result
         rest = [listing for listing in listings if listing.outbox_id not in result.delivered]
-        retried, _ = await self._send_all(classic_messages(rest, self._options))
-        return SendResult(
-            delivered=result.delivered + retried.delivered,
-            retry=retried.retry,
-            retry_after_s=retried.retry_after_s,
-            permanent_error=retried.permanent_error,
-            error=retried.error,
-            pause_all_for_s=retried.pause_all_for_s,
+        then = await self._send_to(rest, routes)
+        return dataclasses.replace(
+            then,
+            refs=result.refs | then.refs,
+            delivered=result.delivered + then.delivered,
+            thread_problem=passed_over or then.thread_problem,
         )
 
-    async def _send_all(self, messages: list[Message]) -> tuple[SendResult, bool]:
+    async def _send_all(self, messages: list[Message], route: Route) -> tuple[SendResult, bool]:
         """Post messages in order, stopping at the first problem.
 
         Stopping keeps the queue in order and sends nothing twice: whatever was not
@@ -697,10 +802,15 @@ class DiscordSender:
         Components V2 specifically.
         """
         delivered: list[int] = []
+        refs: dict[int, str] = {}
         for index, message in enumerate(messages):
-            result, rejected = await self._post(message.payload, message.outbox_ids)
+            result, rejected = await self._request(
+                "POST", route, message.payload, message.outbox_ids
+            )
             if result.delivered:
                 delivered.extend(result.delivered)
+                if message.editable:
+                    refs.update(result.refs)
                 continue
             untried = [i for later in messages[index + 1 :] for i in later.outbox_ids]
             if rejected:
@@ -708,36 +818,104 @@ class DiscordSender:
             return (
                 SendResult(
                     delivered=delivered,
-                    retry=[] if result.permanent_error else [*result.retry, *untried],
+                    retry=[] if result.permanent_error else result.retry,
+                    held=[] if result.permanent_error else [*result.held, *untried],
                     retry_after_s=result.retry_after_s,
                     permanent_error=result.permanent_error,
                     error=result.error,
                     pause_all_for_s=result.pause_all_for_s,
+                    refs=refs,
+                    thread_problem=result.thread_problem,
                 ),
                 rejected,
             )
-        return SendResult.ok(delivered), False
+        return SendResult(delivered=delivered, refs=refs), False
 
     async def send_status(self, message: str) -> str | None:
-        if self._v2:
-            result, rejected = await self._post(status_v2(message, self._options), [])
-            if not rejected:
+        routes = self._routes(None)
+        while True:
+            payload = (status_v2 if self._v2 else status_classic)(message, self._options)
+            result, rejected = await self._request("POST", routes[0], payload, [])
+            if rejected:
+                self._v2 = False
+            elif result.thread_problem:
+                del routes[0]
+            else:
                 return result.failure
-            self._v2 = False
-        result, _ = await self._post(status_classic(message, self._options), [])
-        return result.failure
 
-    async def _post(
-        self, payload: dict[str, Any], outbox_ids: list[int]
+    async def edit(self, notification: PendingNotification) -> SendResult:
+        """Redraw a sent alert with what is known now: the AI's verdict.
+
+        In the style it was sent in and where it was sent, both of which `reply_ref`
+        records: a message sent as embeds stays embeds even if this place has since moved
+        on to cards.
+        """
+        style, message_id, route = _read_ref(notification.reply_ref or "")
+        listing = view(notification, dashboard_url=self._dashboard_url, shown=self._shown)
+        if style == "v2":
+            [message] = v2_messages([listing], self._options)
+        else:
+            [message] = classic_messages([listing], self._options)
+        # An edit cannot change how the message notified.
+        payload = {key: value for key, value in message.payload.items() if key != "flags"}
+        if style == "v2":
+            payload["flags"] = IS_COMPONENTS_V2
+        result, _ = await self._request(
+            "PATCH", route, payload, [listing.outbox_id], message_id=message_id
+        )
+        return result
+
+    async def _request(
+        self,
+        method: str,
+        route: Route,
+        payload: dict[str, Any],
+        outbox_ids: list[int],
+        *,
+        message_id: str | None = None,
     ) -> tuple[SendResult, bool]:
+        if route.by_bot and self._bot_refused:
+            return SendResult(held=outbox_ids, thread_problem=discord_bot.BAD_TOKEN), False
         await self._bucket.acquire()
+        params: dict[str, str] = {}
+        headers = {}
+        if route.by_bot:
+            url = f"{discord_bot.API}/channels/{route.channel}/messages"
+            headers = discord_bot.headers(self._bot_token or "")
+        else:
+            url = f"{self._url}/messages" if message_id else self._url
+            # `wait` makes Discord answer a new message with the message, whose id an edit
+            # needs; without it the answer is an empty 204.
+            params = {"with_components": "true"} | ({} if message_id else {"wait": "true"})
+            if route.channel:
+                params["thread_id"] = route.channel
+        if route.by_bot or message_id:
+            # Only a webhook's new message can choose its name and picture.
+            payload = {k: v for k, v in payload.items() if k not in {"username", "avatar_url"}}
+        if message_id:
+            url += f"/{message_id}"
         try:
-            response = await self._client.post(self._url, params=self._params, json=payload)
+            response = await self._client.request(
+                method, url, params=params, json=payload, headers=headers
+            )
         except httpx.HTTPError as exc:
             return SendResult.transient(outbox_ids, f"could not reach Discord: {exc}"), False
+        if closed := route.closed(response):
+            if closed == discord_bot.BAD_TOKEN:
+                self._bot_refused = True
+            error = f"Discord answered {response.status_code}: {closed}"
+            return SendResult(held=outbox_ids, thread_problem=closed, error=error), False
+        return self._outcome(response, payload, outbox_ids, route)
 
+    @staticmethod
+    def _outcome(
+        response: httpx.Response, payload: dict[str, Any], outbox_ids: list[int], route: Route
+    ) -> tuple[SendResult, bool]:
+        """What Discord's answer means for these alerts, and whether it refused Components V2."""
         if response.is_success:
-            return SendResult.ok(outbox_ids), False
+            return SendResult(
+                delivered=outbox_ids, refs=_refs(payload, response, outbox_ids, route)
+            ), False
 
         if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
             retry_after = _retry_after(response)
@@ -748,11 +926,8 @@ class DiscordSender:
             )
             log.warning("discord.rate_limited", retry_after_s=retry_after, is_global=is_global)
             return (
-                SendResult(
-                    delivered=[],
-                    retry=outbox_ids,
-                    retry_after_s=retry_after,
-                    error="rate limited by Discord",
+                dataclasses.replace(
+                    SendResult.slow_down(outbox_ids, "rate limited by Discord", retry_after),
                     pause_all_for_s=retry_after if is_global else None,
                 ),
                 False,
@@ -775,10 +950,12 @@ class DiscordSender:
             # Our payload is wrong. Retrying an identical payload will fail identically,
             # and each attempt spends the allowance that protects everything else.
             body = response.text[:400]
-            log.error("discord.rejected_payload", body=body)
             rejected_v2 = bool(payload.get("flags", 0) & IS_COMPONENTS_V2) and (
                 "components" in body or "flags" in body
             )
+            if not rejected_v2:
+                # A refused Components V2 message is sent again as embeds, and says so.
+                log.error("discord.rejected_payload", error=body)
             return (
                 SendResult(
                     delivered=[], retry=[], error=f"Discord rejected the message: {body[:200]}"
@@ -791,6 +968,28 @@ class DiscordSender:
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+
+def _refs(
+    payload: dict[str, Any], response: httpx.Response, outbox_ids: list[int], route: Route
+) -> dict[int, str]:
+    """What to call a message about one listing: its style, Discord's id and its route."""
+    if len(outbox_ids) != 1:
+        return {}
+    try:
+        message_id = response.json().get("id")
+    except (ValueError, AttributeError):
+        return {}
+    if not isinstance(message_id, str):
+        return {}
+    style = "v2" if payload.get("flags", 0) & IS_COMPONENTS_V2 else "classic"
+    sender = "bot" if route.by_bot else "webhook"
+    return {outbox_ids[0]: f"{style}:{message_id}:{sender}:{route.channel or ''}"}
+
+
+def _read_ref(ref: str) -> tuple[str, str, Route]:
+    style, message_id, sender, channel = [*ref.split(":"), "", "", ""][:4]
+    return style, message_id, Route(channel or None, by_bot=sender == "bot")
 
 
 def _retry_after(response: httpx.Response) -> float:

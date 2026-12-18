@@ -15,15 +15,14 @@ from __future__ import annotations
 
 import contextlib
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, ClassVar
 
 import httpx
 
-from vinted_bot.config import Settings
-from vinted_bot.db.repo import Destination, PendingNotification
-from vinted_bot.deliver import apprise, discord, ntfy, telegram, webhook
+from vinted_bot.db.repo import Destination, ListingDetails, PendingNotification
+from vinted_bot.deliver import apprise, contents, discord, ntfy, telegram, webhook
 from vinted_bot.deliver.base import SenderConfigError
 from vinted_bot.deliver.dispatcher import awaiting_pairing, build_sender
 from vinted_bot.deliver.labels import labels_for
@@ -31,6 +30,13 @@ from vinted_bot.deliver.render import KINDS, view
 from vinted_bot.vinted.models import Item
 
 SAMPLE_PHOTO = "https://vinted-bot.jaspnerd.dev/assets/demo/straight-leg-jeans.jpg"
+# Front, back and detail, like a real listing: with one photo the "All photos" look and
+# Discord's gallery have nothing to show, and a test of them looks broken.
+SAMPLE_PHOTOS = (
+    SAMPLE_PHOTO,
+    "https://vinted-bot.jaspnerd.dev/assets/demo/straight-leg-jeans-2.jpg",
+    "https://vinted-bot.jaspnerd.dev/assets/demo/straight-leg-jeans-3.jpg",
+)
 SAMPLE_ITEM_ID = 1_000_000_001
 
 # The sample's words in each language the alert labels speak: "(test alert)", the
@@ -46,6 +52,13 @@ _SAMPLE_WORDS: dict[str, tuple[str, str, str]] = {
     "lt": ("bandomasis pranešimas", "Labai gera", "Bandomasis pranešimas"),
     "cs": ("testovací upozornění", "Velmi dobrý", "Testovací upozornění"),
 }
+
+# What a seller might write, for places that show the description. In English everywhere:
+# real descriptions are in whatever language the seller writes.
+_SAMPLE_DESCRIPTION = (
+    "Worn a handful of times, no marks or holes. Waist 39 cm flat, inside leg 81 cm. "
+    "Smoke-free home, sent within two days."
+)
 
 _CURRENCY_BY_TLD = {"co.uk": "GBP", "pl": "PLN", "cz": "CZK", "com": "USD"}
 
@@ -99,7 +112,7 @@ def sample_notification(
         total_price=Decimal("23.80"),
         currency=_CURRENCY_BY_TLD.get(tld, "EUR"),
         photo_url=SAMPLE_PHOTO,
-        photo_urls=(SAMPLE_PHOTO,),
+        photo_urls=SAMPLE_PHOTOS,
         seller_login="sample-seller",
         seller_rating=0.98,
         seller_feedback_count=213,
@@ -118,6 +131,13 @@ def sample_notification(
         margin=Decimal("18.60") if deal else None,
         kind=kind,
         previous_price=Decimal("32.00") if kind == "price_drop" else None,
+        # A seller in the site's own country, as most are.
+        seller_country={"co.uk": "GB", "com": "US"}.get(tld, tld.upper()),
+        details=ListingDetails(
+            description=_SAMPLE_DESCRIPTION,
+            shipping_price=Decimal("3.95"),
+            shipping_currency=_CURRENCY_BY_TLD.get(tld, "EUR"),
+        ),
     )
 
 
@@ -141,7 +161,8 @@ def preview_payload(
         sample_notification(kind, tld=tld, index=i, deal=True)
         for i in range(max(1, min(count, MAX_PREVIEW)))
     ]
-    listings = [view(n, dashboard_url=dashboard_url) for n in batch]
+    shown = contents.shown(config)
+    listings = [view(n, dashboard_url=dashboard_url, shown=shown) for n in batch]
     match destination_kind:
         case "discord":
             options = discord.DiscordOptions.from_config(config)
@@ -170,14 +191,19 @@ def preview_payload(
 async def send_test(
     destination: Destination,
     *,
-    settings: Settings,
-    telegram_token: str | None,
+    dashboard_url: str | None,
+    bot_token: str | None,
+    thread_id: str | None = None,
+    quiet: bool = False,
     tld: str = DEFAULT_SAMPLE_TLD,
     client: httpx.AsyncClient | None = None,
 ) -> TestResult:
     """Send one sample listing through a destination and say plainly how it went.
 
-    `telegram_token` is the bot's current token (managed.telegram_token). `tld` picks the
+    `dashboard_url` is where real alerts link the dashboard (managed.dashboard_url), so
+    the sample looks like them. `bot_token` is the bot's current token
+    (managed.bot_token). `thread_id` is the channel, thread or topic to try instead of
+    the place's own, and `quiet` only shows that it arrives: no ping and no sound. `tld` picks the
     site the sample pretends to be from, which sets its language and currency. `client`
     lets a caller that already holds a connection pool reuse it.
     """
@@ -188,11 +214,20 @@ async def send_test(
             "chat first, then test again.",
         )
 
+    if quiet:
+        config = {**destination.config, "silent": True, "mention": None}
+        destination = replace(destination, config=config)
+
     async with contextlib.AsyncExitStack() as stack:
         if client is None:
             client = await stack.enter_async_context(httpx.AsyncClient(timeout=20.0))
         try:
-            sender = build_sender(destination, settings, client, telegram_token=telegram_token)
+            sender = build_sender(
+                destination,
+                client,
+                bot_token=bot_token,
+                dashboard_url=dashboard_url,
+            )
         except SenderConfigError as exc:
             return TestResult(
                 ok=False, message="This destination is not set up correctly.", detail=str(exc)
@@ -201,14 +236,17 @@ async def send_test(
             # The same steal the preview beside the button shows, so the test pings the
             # mention and buzzes the way the preview promises; an ordinary listing never
             # showed the "ping for steals" mention at all.
-            result = await sender.send([sample_notification(tld=tld, deal=True)])
+            sample = sample_notification(tld=tld, deal=True)
+            result = await sender.send([replace(sample, thread_id=thread_id)])
         finally:
             await sender.aclose()
 
     if result.delivered:
-        return TestResult(
-            ok=True, message=f"Sent. A sample alert should be in {destination.name} now."
-        )
+        where = "there" if thread_id else f"in {destination.name}"
+        sent = f"Sent. A sample alert should be {where} now."
+        if result.thread_problem:
+            sent = f"{result.thread_problem} The sample went to the main channel instead."
+        return TestResult(ok=result.thread_problem is None, message=sent)
     if result.permanent_error:
         return TestResult(
             ok=False,

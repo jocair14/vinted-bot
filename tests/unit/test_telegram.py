@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 from decimal import Decimal
 from typing import Any
 
 import httpx
 import pytest
+import structlog
 
 from tests.unit.sending import Recorder, bare, fast_bucket, notification, telegram_length
+from vinted_bot.db.repo import PendingNotification
 from vinted_bot.deliver.base import SenderConfigError
+from vinted_bot.deliver.dispatcher import TelegramBuckets
+from vinted_bot.deliver.enrich import Wants
 from vinted_bot.deliver.labels import MINUS
+from vinted_bot.deliver.preview import SAMPLE_PHOTOS, sample_notification
+from vinted_bot.deliver.ratelimit import TokenBucket
 from vinted_bot.deliver.telegram import TelegramSender
 
 OK = httpx.Response(200, json={"ok": True})
@@ -101,17 +109,15 @@ async def test_a_price_drop_strikes_through_the_old_price() -> None:
     assert caption.startswith("<b>Price drop</b>") and "<s>£25.00</s>" in caption
 
 
-async def test_buy_is_green_and_open_is_blue() -> None:
+async def test_open_is_green_with_message_beside_it() -> None:
     recorder = Recorder()
 
     await sender(recorder).send([notification(1)])
 
-    rows = recorder.payload()["reply_markup"]["inline_keyboard"]
-    assert [(b["text"], b.get("style")) for row in rows[:2] for b in row] == [
-        ("Buy", "success"),
+    first_row = recorder.payload()["reply_markup"]["inline_keyboard"][0]
+    assert [(b["text"], b.get("style")) for b in first_row] == [
+        ("Open on Vinted", "success"),
         ("Message seller", None),
-        ("Open on Vinted", "primary"),
-        ("eBay sold", None),
     ]
 
 
@@ -121,7 +127,7 @@ async def test_a_public_dashboard_adds_a_button() -> None:
     await sender(recorder, dashboard_url="https://bot.example.net").send([notification(1)])
 
     second_row = recorder.payload()["reply_markup"]["inline_keyboard"][1]
-    assert second_row[1]["url"] == "https://bot.example.net/searches/1"
+    assert second_row[0]["url"] == "https://bot.example.net/searches/1"
 
 
 async def test_every_button_is_an_https_link() -> None:
@@ -140,18 +146,19 @@ async def test_without_a_reachable_dashboard_ebay_sold_prices_take_its_place() -
     await sender(recorder, dashboard_url="http://127.0.0.1:8000").send([notification(1)])
 
     second_row = recorder.payload()["reply_markup"]["inline_keyboard"][1]
-    assert second_row[1]["url"] == (
+    assert second_row[0]["url"] == (
         "https://www.ebay.co.uk/sch/i.html?_nkw=Item+1&LH_Sold=1&LH_Complete=1"
     )
 
 
-async def test_the_photo_search_has_a_row_with_the_price_check_when_there_is_a_dashboard() -> None:
+async def test_the_photo_search_gets_its_own_row_when_the_dashboard_has_a_place() -> None:
     recorder = Recorder()
 
     await sender(recorder, dashboard_url="https://bot.example.net").send([notification(1)])
 
-    third_row = recorder.payload()["reply_markup"]["inline_keyboard"][2]
-    assert [b["text"] for b in third_row] == ["eBay sold", "Photo search"]
+    rows = recorder.payload()["reply_markup"]["inline_keyboard"]
+    assert [b["text"] for b in rows[1]] == ["Dashboard", "eBay sold"]
+    assert [b["text"] for b in rows[2]] == ["Photo search"]
 
 
 async def test_the_photo_search_sends_lens_the_listing_photo() -> None:
@@ -159,8 +166,8 @@ async def test_the_photo_search_sends_lens_the_listing_photo() -> None:
 
     await sender(recorder).send([bare(1)])
 
-    third_row = recorder.payload()["reply_markup"]["inline_keyboard"][2]
-    assert third_row[0]["url"] == (
+    second_row = recorder.payload()["reply_markup"]["inline_keyboard"][1]
+    assert second_row[1]["url"] == (
         "https://lens.google.com/uploadbyurl?url=https%3A%2F%2Fimages.vinted.net%2F1.jpeg"
     )
 
@@ -281,6 +288,15 @@ async def test_a_normal_listing_is_not_silenced() -> None:
     assert "disable_notification" not in recorder.payload()
 
 
+@pytest.mark.parametrize("says", ["message thread not found", "TOPIC_CLOSED"])
+async def test_an_alert_for_a_closed_topic_goes_to_the_main_chat(says: str) -> None:
+    """Telegram's refusal counted as a bad message, so the alert was given up on."""
+    recorder = Recorder(bad_request(f"Bad Request: {says}"))
+    result = await sender(recorder, thread_id="42").send([notification(1)])
+    assert "message_thread_id" not in recorder.payload(1)
+    assert (result.delivered, result.thread_problem is not None) == ([1], True)
+
+
 @pytest.mark.parametrize("key", ["message_thread_id", "thread_id"])
 async def test_forum_topics_are_supported(key: str) -> None:
     recorder = Recorder()
@@ -288,6 +304,66 @@ async def test_forum_topics_are_supported(key: str) -> None:
     await sender(recorder, chat_id="-100123", **{key: "42"}).send([notification(1)])
 
     assert recorder.payload()["message_thread_id"] == "42"
+
+
+UPGRADED = httpx.Response(
+    400,
+    json={
+        "ok": False,
+        "error_code": 400,
+        "description": "Bad Request: group chat was upgraded to a supergroup chat",
+        "parameters": {"migrate_to_chat_id": -1009876},
+    },
+)
+
+
+async def test_a_group_that_became_a_supergroup_still_gets_the_alert() -> None:
+    recorder = Recorder(UPGRADED)
+
+    result = await sender(recorder, chat_id="-555").send([notification(1)])
+
+    assert (result.delivered, recorder.payload(1)["chat_id"]) == ([1], "-1009876")
+
+
+async def test_a_group_that_became_a_supergroup_is_followed_from_then_on() -> None:
+    recorder = Recorder(UPGRADED)
+    telegram = sender(recorder, chat_id="-555")
+
+    await telegram.send([notification(1)])
+    await telegram.send([notification(2)])
+
+    assert recorder.payload(2)["chat_id"] == "-1009876"
+
+
+async def test_the_move_is_reported_so_it_can_be_kept() -> None:
+    moves: list[tuple[str, str]] = []
+
+    async def moved(old: str, new: str) -> None:
+        moves.append((old, new))
+
+    recorder = Recorder(UPGRADED)
+    telegram = TelegramSender(
+        {"chat_id": "-555"},
+        bot_token="t",
+        client=recorder.client(),
+        bucket=fast_bucket(),
+        on_chat_moved=moved,
+    )
+
+    await telegram.send([notification(1)])
+
+    assert moves == [("-555", "-1009876")]
+
+
+async def test_the_test_alert_has_photos_for_the_gallery() -> None:
+    """With one photo, "Send a test" on an All photos place showed nothing to swipe."""
+    recorder = Recorder()
+
+    await sender(recorder, style="gallery").send([sample_notification(deal=True)])
+
+    assert recorder.method() == "sendRichMessage"
+    sent = json.dumps(recorder.payload())
+    assert all(photo in sent for photo in SAMPLE_PHOTOS)
 
 
 async def test_an_unknown_style_is_a_configuration_error() -> None:
@@ -313,6 +389,78 @@ async def test_gallery_style_sends_a_rich_message_with_a_slideshow() -> None:
 
     assert recorder.method() == "sendRichMessage"
     assert recorder.payload()["rich_message"]["html"].startswith("<tg-slideshow><img ")
+
+
+class ListingPages:
+    """Stands in for reading listings' pages: every photo, or nothing when it fails."""
+
+    def __init__(self, photos: tuple[str, ...] = ()) -> None:
+        self.photos = photos
+        self.read: list[int] = []
+
+    async def __call__(
+        self, notification: PendingNotification, wants: Wants
+    ) -> PendingNotification:
+        if not wants.photos:
+            return notification
+        self.read.append(notification.item.item_id)
+        if len(self.photos) <= 1:
+            return notification
+        item = notification.item.model_copy(update={"photo_urls": self.photos})
+        return dataclasses.replace(notification, item=item)
+
+
+def all_photos_sender(recorder: Recorder, pages: ListingPages, **config: Any) -> TelegramSender:
+    return TelegramSender(
+        {"chat_id": "123", **config},
+        bot_token="t",
+        client=recorder.client(),
+        bucket=fast_bucket(),
+        enrich=pages,
+    )
+
+
+def one_photo(item_id: int) -> PendingNotification:
+    """A listing as search shows it now: a single photo."""
+    cover = f"https://images.vinted.net/{item_id}.jpeg"
+    return notification(item_id, photo_url=cover, photo_urls=(cover,))
+
+
+async def test_all_photos_reads_the_listing_page_for_the_rest() -> None:
+    recorder = Recorder()
+    pages = ListingPages(tuple(f"https://images.vinted.net/1-{n}.jpeg" for n in range(3)))
+
+    await all_photos_sender(recorder, pages, style="gallery").send([one_photo(1)])
+
+    assert pages.read == [1]
+    assert recorder.payload()["rich_message"]["html"].count("<img ") == 3
+
+
+async def test_all_photos_sends_the_one_photo_when_the_page_cannot_be_read() -> None:
+    recorder = Recorder()
+
+    result = await all_photos_sender(recorder, ListingPages(), style="gallery").send([one_photo(1)])
+
+    assert result.delivered == [1]
+    assert recorder.payload()["rich_message"]["html"].count("<img ") == 1
+
+
+async def test_the_one_photo_look_reads_no_listing_pages() -> None:
+    pages = ListingPages(("a", "b"))
+
+    await all_photos_sender(Recorder(), pages, style="photo").send([one_photo(1)])
+
+    assert pages.read == []
+
+
+async def test_a_burst_reads_pages_only_for_the_listings_sent_one_by_one() -> None:
+    pages = ListingPages(("a", "b"))
+
+    await all_photos_sender(Recorder(), pages, style="gallery").send(
+        [one_photo(i) for i in range(1, 9)]
+    )
+
+    assert pages.read == [1, 2, 3, 4, 5], "the other three go in one digest"
 
 
 async def test_the_gallery_keeps_title_hashtags_as_text() -> None:
@@ -357,6 +505,46 @@ async def test_a_malformed_caption_is_not_retried_as_text() -> None:
     result = await sender(recorder).send([notification(1)])
 
     assert (len(recorder.requests), result.delivered, result.retry) == (1, [], [])
+
+
+async def test_a_photo_that_falls_back_fine_is_not_reported_as_an_error() -> None:
+    recorder = Recorder(bad_request("Bad Request: failed to get HTTP URL content"))
+
+    with structlog.testing.capture_logs() as events:
+        await sender(recorder).send([notification(1)])
+
+    assert [e["event"] for e in events if e["log_level"] == "error"] == []
+
+
+async def test_a_refusal_is_reported_with_what_telegram_said() -> None:
+    recorder = Recorder(bad_request("Bad Request: can't parse entities"))
+
+    with structlog.testing.capture_logs() as events:
+        await sender(recorder).send([notification(1)])
+
+    errors = [e for e in events if e["log_level"] == "error"]
+    assert [(e["event"], e["error"]) for e in errors] == [
+        ("telegram.rejected_payload", "Bad Request: can't parse entities")
+    ]
+
+
+async def test_a_delivered_status_notice_logs_no_error() -> None:
+    """Every notice used to log telegram.rejected_payload though it arrived (#51)."""
+    with structlog.testing.capture_logs() as events:
+        failure = await sender(Recorder()).send_status("vinted.fr is blocking requests")
+
+    assert failure is None
+    assert [e["event"] for e in events if e["log_level"] == "error"] == []
+
+
+async def test_listings_after_a_rate_limit_wait_without_spending_a_try() -> None:
+    recorder = Recorder(
+        httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 3}}),
+    )
+
+    result = await sender(recorder).send([notification(1), notification(2)])
+
+    assert (result.retry, result.held) == ([], [1, 2])
 
 
 # --- Bursts ----------------------------------------------------------------------------
@@ -457,7 +645,7 @@ async def test_telegram_rate_limits_are_honoured_exactly() -> None:
 
     result = await sender(recorder).send([notification(1)])
 
-    assert (result.retry_after_s, result.retry) == (7.0, [1])
+    assert (result.retry_after_s, result.held) == (7.0, [1])
 
 
 async def test_an_unreadable_reply_is_retried() -> None:
@@ -466,3 +654,45 @@ async def test_an_unreadable_reply_is_retried() -> None:
     result = await sender(recorder).send([notification(1)])
 
     assert result.retry == [1]
+
+
+# --- Pacing -------------------------------------------------------------------------
+
+
+class CountingBucket(TokenBucket):
+    def __init__(self) -> None:
+        super().__init__(1000.0, capacity=1000.0)
+        self.taken = 0
+
+    async def acquire(self, tokens: float = 1.0) -> float:
+        self.taken += 1
+        return await super().acquire(tokens)
+
+
+async def test_the_bot_wide_budget_is_charged_per_message_not_per_listing() -> None:
+    """A digest of several listings is one message; it was charged as one per listing."""
+    recorder = Recorder()
+    bot = CountingBucket()
+    telegram = TelegramSender(
+        {"chat_id": "123"},
+        bot_token="t",
+        client=recorder.client(),
+        bucket=fast_bucket(),
+        bot_bucket=bot,
+    )
+
+    await telegram.send([notification(n) for n in range(1, 11)])
+
+    assert bot.taken == len(recorder.requests) < 10
+
+
+def test_two_topics_of_one_group_share_the_group_s_pace() -> None:
+    """A bucket per place let two forum topics send twice what the group allows."""
+    buckets = TelegramBuckets()
+    group = {"chat_id": "-1001", "chat_type": "supergroup"}
+
+    first = buckets.for_chat({**group, "thread_id": "2"})
+    second = buckets.for_chat({**group, "thread_id": "7"})
+
+    assert first is second
+    assert buckets.for_chat({"chat_id": "42"}) is not first

@@ -21,11 +21,11 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
-from tests.conftest import LOCAL_CLIENT, ScriptedTransport
+from tests.conftest import LOCAL_CLIENT, ScriptedTransport, telegram_message
 from vinted_bot.botctl.telegram_bot import claim_pairing
 from vinted_bot.config import Settings
 from vinted_bot.db import Database
-from vinted_bot.db.repo import Repo
+from vinted_bot.db.repo import Repo, RouteThread
 from vinted_bot.vinted.client import VintedClient
 from vinted_bot.vinted.models import Item
 from vinted_bot.vinted.session import SessionManager
@@ -579,6 +579,55 @@ async def test_the_editor_shows_where_a_search_sends(client: TestClient, repo: R
     assert f'name="dest" value="{phone}" checked' in page
 
 
+async def test_a_search_can_post_to_its_own_discord_thread(client: TestClient, repo: Repo) -> None:
+    query_id = await _search(repo)
+    webhook = await repo.add_destination(
+        kind="discord", name="Phones", config={"url": "https://discord.com/api/webhooks/1/x"}
+    )
+
+    client.post(
+        f"/searches/{query_id}",
+        data=_form(
+            dest=[str(webhook)], **{f"thread_{webhook}": "https://discord.com/channels/1/222"}
+        ),
+    )
+    page = client.get(f"/searches/{query_id}/edit").text
+
+    assert await repo.route_threads(query_id) == {webhook: RouteThread("222")}
+    assert f'name="thread_{webhook}" type="text" value="222"' in page
+
+
+async def test_a_thread_that_does_not_read_is_shown_next_to_its_place(
+    client: TestClient, repo: Repo
+) -> None:
+    query_id = await _search(repo)
+    webhook = await repo.add_destination(
+        kind="discord", name="Phones", config={"url": "https://discord.com/api/webhooks/1/x"}
+    )
+
+    response = client.post(
+        f"/searches/{query_id}",
+        data=_form(dest=[str(webhook)], **{f"thread_{webhook}": "the apple one"}),
+    )
+
+    assert f'id="err-thread_{webhook}"' in response.text
+    assert await repo.explicit_routes(query_id) == []
+
+
+async def test_words_left_out_of_every_search_are_saved_in_settings(
+    client: TestClient, repo: Repo
+) -> None:
+    client.post("/settings/excluded", data={"words": "replica,pokemon > 12.5"})
+
+    assert await repo.excluded_everywhere() == ["replica", "pokemon > 12.5"]
+    assert "pokemon &gt; 12.5" in client.get("/settings").text
+
+    response = client.post("/settings/excluded", data={"words": "pokemon > cheap"})
+
+    assert response.status_code == 200
+    assert await repo.excluded_everywhere() == ["replica", "pokemon > 12.5"]
+
+
 async def test_bulk_pause_pauses_the_chosen_searches(client: TestClient, repo: Repo) -> None:
     first, second = await _search(repo, "A"), await _search(repo, "B")
 
@@ -899,6 +948,33 @@ async def test_an_ntfy_topic_with_spaces_is_refused(client: TestClient, repo: Re
     assert await repo.list_destinations() == []
 
 
+BROWSER_FORM = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+
+
+def test_a_form_posted_without_javascript_comes_back_to_the_page(client: TestClient) -> None:
+    """A plain form post got a page of raw JSON back."""
+    response = client.post(
+        "/destinations",
+        data={"kind": "ntfy", "ntfy_topic": "my topic"},
+        headers=BROWSER_FORM,
+        follow_redirects=False,
+    )
+
+    assert (response.status_code, response.headers["location"]) == (303, "/alerts")
+    assert "vs_toast" in response.headers["set-cookie"]
+
+
+def test_a_setting_posted_without_javascript_comes_back_to_settings(client: TestClient) -> None:
+    response = client.post(
+        "/settings",
+        data={"key": "timezone", "value": "Mars/Base"},
+        headers=BROWSER_FORM,
+        follow_redirects=False,
+    )
+
+    assert (response.status_code, response.headers["location"]) == (303, "/settings")
+
+
 async def test_tier_choices_are_saved(client: TestClient, repo: Repo) -> None:
     phone = await repo.add_destination(kind="ntfy", name="Phone", config={"topic": "t"})
 
@@ -964,11 +1040,125 @@ async def test_pairing_telegram_finishes_when_the_bot_claims_the_code(
 ) -> None:
     paired = make_client(telegram_bot_token=SecretStr("1:abc"))
     started = paired.post("/destinations/telegram/pair").json()
-    await claim_pairing(repo, started["code"], chat_id=42, thread_id=None)
+    await claim_pairing(repo, started["code"], telegram_message(42, "/start"))
 
     status = paired.get(f"/destinations/telegram/pair/{started['id']}").json()
 
     assert status == {"connected": True, "chat": "42"}
+
+
+JSON = {"accept": "application/json"}
+
+
+async def _connected_chat(
+    make_client: Callable[..., TestClient], repo: Repo, chat_id: int, **chat: Any
+) -> tuple[TestClient, int]:
+    paired = make_client(telegram_bot_token=SecretStr("1:abc"))
+    started = paired.post("/destinations/telegram/pair").json()
+    await claim_pairing(repo, started["code"], telegram_message(chat_id, "/start", **chat))
+    return paired, started["id"]
+
+
+async def test_a_telegram_place_keeps_the_name_typed_for_it(
+    make_client: Callable[..., TestClient], repo: Repo
+) -> None:
+    """Issue #39: the typed name was dropped, so every Telegram place read "Telegram"."""
+    paired, place = await _connected_chat(make_client, repo, 42)
+
+    answer = paired.post(
+        "/destinations",
+        data={"kind": "telegram", "telegram_id": str(place), "name": "Me"},
+        headers=JSON,
+    )
+
+    destination = await repo.get_destination(place)
+    assert answer.json() == {"ok": True, "id": place}
+    assert destination is not None and destination.name == "Me"
+
+
+async def test_a_telegram_place_saved_without_a_name_keeps_its_chat_s(
+    make_client: Callable[..., TestClient], repo: Repo
+) -> None:
+    paired, place = await _connected_chat(
+        make_client, repo, -100, chat_type="group", title="Family group"
+    )
+
+    paired.post("/destinations", data={"kind": "telegram", "telegram_id": str(place), "name": ""})
+
+    destination = await repo.get_destination(place)
+    assert destination is not None and destination.name == "Family group"
+
+
+async def test_a_telegram_place_cannot_be_saved_before_its_chat_connects(
+    make_client: Callable[..., TestClient],
+) -> None:
+    paired = make_client(telegram_bot_token=SecretStr("1:abc"))
+    started = paired.post("/destinations/telegram/pair").json()
+
+    answer = paired.post(
+        "/destinations",
+        data={"kind": "telegram", "telegram_id": str(started["id"])},
+        headers=JSON,
+    )
+
+    assert (answer.status_code, answer.json()["field"]) == (400, "telegram")
+
+
+async def test_the_alerts_page_tells_telegram_chats_apart(client: TestClient, repo: Repo) -> None:
+    for name, config in [
+        ("Me", {"chat_id": "42", "chat_type": "private", "chat_title": "Stepan"}),
+        ("Family", {"chat_id": "-100", "chat_type": "group", "chat_title": "Family group"}),
+        (
+            "Sneakers",
+            {
+                "chat_id": "-200",
+                "chat_type": "supergroup",
+                "chat_title": "Resellers",
+                "thread_id": "7",
+                "topic_title": "Sneakers",
+            },
+        ),
+    ]:
+        await repo.add_destination(kind="telegram", name=name, config=config)
+
+    page = client.get("/alerts").text
+
+    assert "Private chat: Stepan" in page
+    assert "Group: Family group" in page
+    assert "Group: Resellers, topic Sneakers" in page
+
+
+async def test_a_place_can_be_renamed_on_its_card(client: TestClient, repo: Repo) -> None:
+    place = await repo.add_destination(kind="telegram", name="Telegram", config={"chat_id": "42"})
+
+    client.post(f"/destinations/{place}/options", data={"tiers": ["steal"], "name": "Me"})
+
+    destination = await repo.get_destination(place)
+    assert destination is not None and destination.name == "Me"
+
+
+async def test_a_place_cannot_be_left_without_a_name(client: TestClient, repo: Repo) -> None:
+    place = await repo.add_destination(kind="ntfy", name="Phone", config={"topic": "t"})
+
+    answer = client.post(f"/destinations/{place}/options", data={"tiers": ["steal"], "name": " "})
+
+    destination = await repo.get_destination(place)
+    assert (answer.json()["field"], destination and destination.name) == ("name", "Phone")
+
+
+async def test_moving_a_telegram_place_to_another_topic_forgets_the_old_topic_s_name(
+    client: TestClient, repo: Repo
+) -> None:
+    place = await repo.add_destination(
+        kind="telegram",
+        name="Sneakers",
+        config={"chat_id": "-200", "thread_id": "7", "topic_title": "Sneakers"},
+    )
+
+    client.post(f"/destinations/{place}/options", data={"tiers": ["steal"], "thread_id": "9"})
+
+    destination = await repo.get_destination(place)
+    assert destination is not None and "topic_title" not in destination.config
 
 
 # --- Watchlist, settings, data ---------------------------------------------------------
@@ -1186,6 +1376,39 @@ def test_a_failed_test_send_offers_the_fix(client: TestClient, outgoing: Outgoin
     )
 
     assert "That didn't arrive" in result.text
+
+
+def test_setup_never_writes_a_place_s_secret_into_a_later_page(
+    client: TestClient, outgoing: Outgoing
+) -> None:
+    """The hidden field carrying the answers held the webhook address, and email
+    passwords, on every page after the one they were typed on."""
+    outgoing.status = 404
+    page = client.post(
+        "/welcome/search",
+        data={
+            "state": json.dumps({"tld": "fr"}),
+            "submitted": "1",
+            "mode": "paste",
+            "link": SEARCH_URL,
+        },
+    )
+    result = client.post(
+        "/welcome/alerts",
+        data={
+            "state": _state_of(page.text),
+            "submitted": "1",
+            "kind": "discord",
+            "discord_url": "discord.com/api/webhooks/1/s3cret-token",
+        },
+    )
+    assert "That didn't arrive" in result.text
+    assert "s3cret-token" not in result.text
+
+    outgoing.status = 204
+    client.post("/welcome/test", data={"state": _state_of(result.text)})
+
+    assert "s3cret-token" in str(outgoing.requests[-1].url)
 
 
 def test_a_missing_link_in_setup_is_shown_beside_the_field(client: TestClient) -> None:
@@ -1442,3 +1665,51 @@ async def test_a_block_past_an_hour_says_how_long_it_has_lasted(
     page = client.get("/searches").text
 
     assert ("going on for 1 hour" in page, "within an hour" in page) == (True, False)
+
+
+async def test_a_blocked_seller_s_finds_do_not_shorten_the_page(
+    client: TestClient, repo: Repo
+) -> None:
+    """Blocked sellers were filtered out after taking the newest 60, so a page came up
+    short while older finds waited behind "Show older"."""
+    query_id = await _search(repo)
+    await _found(repo, query_id, *(_item(n) for n in range(1, 51)))
+    await _found(repo, query_id, *(_item(n, seller_id=99) for n in range(51, 71)))
+    await repo.block_seller(99, login="spammer")
+    await repo.set_onboarded(True)
+
+    page = client.get("/").text
+
+    assert page.count('class="item ') == 50
+
+
+def _older_row(page: str) -> str:
+    """The opening tag of the row holding "Show older finds"."""
+    found = re.search(r"<div[^>]*>\s*<button[^>]*data-older=", page)
+    assert found is not None
+    return found.group(0)
+
+
+async def test_a_short_finds_page_keeps_its_older_button_for_when_cards_are_dropped(
+    client: TestClient, repo: Repo
+) -> None:
+    """The page drops its oldest cards as new finds arrive (issue #64). With the button
+    missing, there would be no way back to them."""
+    await _found(repo, await _search(repo), _item(1))
+
+    assert " hidden>" in _older_row(client.get("/").text)
+
+
+async def test_finds_sorted_by_price_have_no_older_button(client: TestClient, repo: Repo) -> None:
+    await _found(repo, await _search(repo), _item(1))
+
+    assert "data-older" not in client.get("/?sort=cheap").text
+
+
+async def test_new_finds_do_not_land_on_top_of_a_sorted_page(
+    client: TestClient, repo: Repo
+) -> None:
+    await _found(repo, await _search(repo), _item(1))
+
+    assert "data-still" not in client.get("/").text
+    assert "data-still" in client.get("/?sort=cheap").text

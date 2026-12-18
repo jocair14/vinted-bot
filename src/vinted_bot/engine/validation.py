@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -39,6 +40,10 @@ MAX_NOTES_LENGTH = 2_000
 MAX_RATING = 5.0
 
 QUIET_MODES = ("hold", "drop", "silent")
+# What the AI does with a search's finds: nothing, add its verdict to the alert, or hold the
+# alert a few seconds for the verdict and drop it on "skip".
+AI_MODES = ("off", "annotate", "gate")
+MAX_WISH_LENGTH = 1_000
 
 _HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 _COLOR = re.compile(r"^#?([0-9a-fA-F]{6})$")
@@ -118,6 +123,91 @@ def parse_words(value: str | list[str] | None, *, field: str = "words") -> list[
     if len(words) > MAX_WORDS:
         raise InvalidInputError(field, f"At most {MAX_WORDS} keywords.")
     return words
+
+
+# "pokemon > 15": leave a word out only above (or below) a total price. People write it
+# with or without spaces, with a decimal comma, and often with the currency after it.
+_PRICED_WORD = re.compile(
+    r"^(?P<word>.+?)\s*(?P<op>[<>])\s*(?P<amount>\d+(?:[.,]\d+)?)\s*"
+    r"(?:€|£|\$|zł|kr|kč|ft|lei|eur|gbp|usd|pln|sek|dkk|czk|huf|ron)?\.?\s*$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ExcludedWord:
+    """A word that leaves a listing out, at any price or only above or below one.
+
+    The price is the total with buyer protection, in the search's own currency, like
+    the search's price limits.
+    """
+
+    word: str
+    above: Decimal | None = None
+    below: Decimal | None = None
+
+    def __str__(self) -> str:
+        if self.above is not None:
+            return f"{self.word} > {self.above}"
+        if self.below is not None:
+            return f"{self.word} < {self.below}"
+        return self.word
+
+
+def excluded_word(text: str, *, field: str = "banned_keywords") -> ExcludedWord:
+    """Read one excluded word, with its price rule if it has one."""
+    text = text.strip()
+    if "<" not in text and ">" not in text:
+        return ExcludedWord(text)
+    match = _PRICED_WORD.match(text)
+    if match is None or not match.group("word").strip(" <>"):
+        raise InvalidInputError(
+            field,
+            f"{text!r} is not a price rule. Write the word, then > or <, then the price, "
+            "like pokemon > 15.",
+        )
+    amount = Decimal(match.group("amount").replace(",", "."))
+    word = match.group("word").strip()
+    if match.group("op") == ">":
+        return ExcludedWord(word, above=amount)
+    return ExcludedWord(word, below=amount)
+
+
+def parse_excluded_words(
+    value: str | list[str] | None, *, field: str = "banned_keywords"
+) -> list[str]:
+    """Words to leave out, each checked and written the same way ("pokemon > 15")."""
+    words: list[str] = []
+    for raw in parse_words(value, field=field):
+        word = str(excluded_word(raw, field=field))
+        if word not in words:
+            words.append(word)
+    return words
+
+
+# A thread's or topic's link, as Discord's and Telegram's "Copy link" give it.
+_DISCORD_LINK = re.compile(
+    r"^https?://(?:\w+\.)?discord(?:app)?\.com/channels/\d+/(\d+)(?:/\d+)?/?$", re.IGNORECASE
+)
+_TELEGRAM_LINK = re.compile(r"^https?://t\.me/(?:c/\d+|\w+)/(\d+)(?:/\d+)?/?$", re.IGNORECASE)
+
+
+def parse_thread_id(value: str | None, *, field: str = "thread_id") -> str | None:
+    """A Discord thread or Telegram topic: its number, or a link to it or to a message
+    in it. None for empty, which means the place's own thread or the main channel."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return text
+    for link in (_DISCORD_LINK, _TELEGRAM_LINK):
+        if match := link.match(text):
+            return match.group(1)
+    raise InvalidInputError(
+        field,
+        "Paste the thread's link (Copy link in Discord or Telegram) or type its number. "
+        "Leave it empty for the main channel.",
+    )
 
 
 def parse_regex(value: str | None) -> str | None:
@@ -259,6 +349,19 @@ def parse_notes(value: str | None) -> str | None:
     if len(notes) > MAX_NOTES_LENGTH:
         raise InvalidInputError("notes", f"Keep notes under {MAX_NOTES_LENGTH} characters.")
     return notes or None
+
+
+def parse_ai(wish: str | None, mode: str | None) -> tuple[str | None, str]:
+    """A search's wish for the AI, in the buyer's own words, and what the AI does with it."""
+    text = (wish or "").strip()
+    if len(text) > MAX_WISH_LENGTH:
+        raise InvalidInputError("ai_wish", f"Keep the wish under {MAX_WISH_LENGTH} characters.")
+    chosen = mode or "off"
+    if chosen not in AI_MODES:
+        raise InvalidInputError("ai_mode", "Choose off, add a verdict, or only alert on a match.")
+    if chosen != "off" and not text:
+        raise InvalidInputError("ai_wish", "Write what you are looking for, so the AI can judge.")
+    return text or None, chosen
 
 
 def parse_timezone(value: str) -> str:

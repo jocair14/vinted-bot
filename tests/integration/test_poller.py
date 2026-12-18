@@ -16,10 +16,11 @@ from typing import Any
 import pytest
 
 from tests.conftest import ScriptedTransport
-from vinted_bot.config import Settings
+from vinted_bot.config import MAX_BACKOFF_S, Settings
 from vinted_bot.db.repo import Repo
 from vinted_bot.engine import poller as poller_module
 from vinted_bot.engine.poller import Poller
+from vinted_bot.telemetry import recorder
 from vinted_bot.vinted.client import VintedClient
 from vinted_bot.vinted.proxies import ProxyRotation
 from vinted_bot.vinted.session import SessionManager
@@ -279,6 +280,16 @@ async def test_rate_limiting_waits_exactly_as_long_as_asked(
     )
 
 
+async def test_a_very_long_rate_limit_wait_is_capped_like_the_backoff(
+    transport: ScriptedTransport, repo: Repo, settings: Settings, db: Any
+) -> None:
+    """Longer than that, the health check took a waiting search for a stuck one."""
+    poller, _ = await make_poller(transport, repo, settings, db=db)
+    transport.queue_status(429, "slow down", **{"retry-after": "7200"})
+
+    assert await poller.tick() == MAX_BACKOFF_S
+
+
 async def test_an_expired_token_is_replaced_and_the_next_check_works(
     transport: ScriptedTransport,
     repo: Repo,
@@ -358,6 +369,49 @@ async def test_a_response_that_is_not_a_catalog_is_reported_not_announced(
     assert not work.is_set()
 
 
+async def test_an_endpoint_that_is_gone_backs_off_instead_of_asking_every_check(
+    transport: ScriptedTransport, repo: Repo, settings: Settings, db: Any
+) -> None:
+    poller, _ = await make_poller(transport, repo, settings, db=db)
+    transport.queue_status(404, "")
+
+    delay = await poller.tick()
+
+    assert delay > poller.query.poll_interval_s * 1.5
+    assert (await repo.get_state(poller.query.id)).last_status == "api_changed"
+
+
+async def test_a_search_vinted_keeps_refusing_is_paused_and_the_person_told(
+    transport: ScriptedTransport, repo: Repo, settings: Settings, db: Any
+) -> None:
+    """A 400 used to be retried at the normal pace forever, every few seconds."""
+    poller, _ = await make_poller(transport, repo, settings, db=db)
+    destination_id = await repo.add_destination(kind="webhook", name="t", config={"url": "x"})
+    await repo.set_notify_status(destination_id, True)
+    for _ in range(3):
+        transport.queue_status(400, '{"message": "bad catalog_ids"}')
+
+    delays = [await poller.tick() for _ in range(3)]
+
+    assert delays[0] > poller.query.poll_interval_s * 1.5
+    query = await repo.get_query(poller.query.id)
+    assert query is not None and query.paused
+    notices = await repo.due_status_notices(now=int(time.time()) + 1)
+    assert [notice.destination_id for notice in notices] == [destination_id]
+
+
+async def test_one_refusal_of_a_search_does_not_pause_it(
+    transport: ScriptedTransport, repo: Repo, settings: Settings, db: Any
+) -> None:
+    poller, _ = await make_poller(transport, repo, settings, db=db)
+    transport.queue_status(400, "")
+
+    await poller.tick()
+
+    query = await repo.get_query(poller.query.id)
+    assert query is not None and not query.paused
+
+
 async def test_listings_over_the_total_price_limit_are_skipped(
     transport: ScriptedTransport,
     repo: Repo,
@@ -427,3 +481,27 @@ async def test_server_errors_are_transient(
 
     assert delay > 0
     assert (await repo.get_state(poller.query.id)).last_status == "network"
+
+
+async def test_checks_and_blocks_are_counted_for_the_usage_statistics(
+    transport: ScriptedTransport,
+    repo: Repo,
+    settings: Settings,
+    db: Any,
+    make_item: Callable[..., dict[str, Any]],
+) -> None:
+    recorder.activate()
+    poller, _ = await make_poller(transport, repo, settings, db=db)
+    transport.queue_status(403, "Forbidden")
+    await poller.tick()
+    now = int(time.time())
+    transport.queue_catalog([make_item(1, photo_ts=now), make_item(2, photo_ts=now)])
+    await poller.tick()
+
+    counters, timings = recorder.take_totals()
+
+    assert counters["checks_blocked"] == 1
+    assert counters["checks_ok"] == 1
+    assert counters["items_seen"] == 2
+    assert timings["block_minutes"]["count"] == 1
+    assert timings["vinted_search_ms"]["count"] == 2

@@ -31,10 +31,17 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramMigrateToChat,
+    TelegramNetworkError,
+)
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
+    BotCommand,
     CallbackQuery,
+    Chat,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -42,20 +49,27 @@ from aiogram.types import (
     TelegramObject,
 )
 
-from vinted_bot import managed
-from vinted_bot.config import Settings
+from vinted_bot import managed, telemetry
+from vinted_bot.config import Settings, in_container
 from vinted_bot.db.repo import DuplicateSearchError, Repo
+from vinted_bot.deliver.dispatcher import move_telegram_chat
 from vinted_bot.deliver.labels import labels_for
+from vinted_bot.deliver.render import reachable_dashboard
 from vinted_bot.deliver.telegram import ACTION_PREFIX, BLOCK, HIDE, MUTE
 from vinted_bot.engine import health
 from vinted_bot.engine.validation import InvalidInputError
 from vinted_bot.log import get_logger
+from vinted_bot.network import is_local_address
 from vinted_bot.vinted import urls
 
 log = get_logger(__name__)
 
 # Long enough that a code cannot be guessed, short enough to paste into a URL.
 _CODE_BYTES = 8
+
+# How long the bot waits for Telegram to describe the connected chats before it starts
+# answering: names are nice to have, the bot answering is not optional.
+REFRESH_CHATS_S = 15.0
 
 # A pairing code that goes unused expires, so a link left in a chat log is not a way in.
 PAIRING_TTL_S = 1800
@@ -67,8 +81,12 @@ def new_pairing_code() -> str:
     return secrets.token_urlsafe(_CODE_BYTES)
 
 
-async def create_pairing(repo: Repo, name: str) -> tuple[int, str]:
+async def create_pairing(repo: Repo, name: str | None) -> tuple[int, str]:
     """Set up a Telegram destination waiting for someone to claim it.
+
+    Without a name it is named after the chat that claims it ("Family group", or the
+    person's own name for a private chat), so two Telegram places never both read
+    "Telegram".
 
     Asking for a link twice — because the first one expired, or went to the wrong chat —
     refreshes the code on the destination already waiting rather than leaving a second one
@@ -76,18 +94,58 @@ async def create_pairing(repo: Repo, name: str) -> tuple[int, str]:
     connects you to a destination nothing feeds.
     """
     code = new_pairing_code()
-    config = {"pairing_code": code, "created_at": int(time.time())}
+    config: dict[str, Any] = {"pairing_code": code, "created_at": int(time.time())}
+    if not name:
+        config["name_from_chat"] = True
 
     for destination in await repo.list_destinations():
         if destination.kind == "telegram" and destination.config.get("pairing_code"):
             await repo.update_destination_config(destination.id, config)
+            if name:
+                await repo.rename_destination(destination.id, name)
             return destination.id, code
 
-    destination_id = await repo.add_destination(kind="telegram", name=name, config=config)
+    destination_id = await repo.add_destination(
+        kind="telegram", name=name or "Telegram", config=config
+    )
     return destination_id, code
 
 
-async def claim_pairing(repo: Repo, code: str, chat_id: int, thread_id: int | None) -> int | None:
+def chat_details(chat: Chat, topic: str | None = None) -> dict[str, str]:
+    """What tells a chat apart on the dashboard: what kind it is and what Telegram calls it.
+
+    A group or channel has a title. A private chat is the other person's name, which is
+    what tells a second Telegram account from the first; an account with no name left (a
+    deleted one) still has its @username, or failing that nothing.
+    """
+    person = " ".join(part for part in (chat.first_name, chat.last_name) if part)
+    title = chat.title or person or (f"@{chat.username}" if chat.username else "")
+    details = {"chat_type": chat.type}
+    if title:
+        details["chat_title"] = title
+    if topic:
+        details["topic_title"] = topic
+    return details
+
+
+def _topic_name(message: Message) -> str | None:
+    """The forum topic a message was sent in, by name, when Telegram says it.
+
+    A message in a topic replies to the topic's opening service message, which carries the
+    name. The General topic has no thread and so no name.
+    """
+    opening = message.reply_to_message
+    if message.message_thread_id is None or opening is None:
+        return None
+    created = opening.forum_topic_created
+    return created.name if created is not None else None
+
+
+# What a waiting destination holds only until a chat claims it.
+_PAIRING_KEYS = frozenset({"pairing_code", "created_at", "name_from_chat"})
+
+
+async def claim_pairing(repo: Repo, code: str, message: Message) -> int | None:
     """Bind a waiting destination to the chat that presented the code."""
     for destination in await repo.list_destinations():
         config: dict[str, Any] = destination.config
@@ -95,10 +153,18 @@ async def claim_pairing(repo: Repo, code: str, chat_id: int, thread_id: int | No
             continue
         if int(time.time()) - int(config.get("created_at", 0)) > PAIRING_TTL_S:
             return None
-        new_config = {"chat_id": str(chat_id)}
-        if thread_id is not None:
-            new_config["message_thread_id"] = str(thread_id)
+        details = chat_details(message.chat, _topic_name(message))
+        # What was chosen while it waited (tiers, style) stays; only the pairing goes.
+        kept = {k: v for k, v in config.items() if k not in _PAIRING_KEYS}
+        new_config: dict[str, Any] = {**kept, "chat_id": str(message.chat.id), **details}
+        if message.message_thread_id is not None:
+            new_config["thread_id"] = str(message.message_thread_id)
         await repo.update_destination_config(destination.id, new_config)
+        if config.get("name_from_chat") and "chat_title" in details:
+            name = details["chat_title"]
+            if "topic_title" in details:
+                name = f"{name}, {details['topic_title']}"
+            await repo.rename_destination(destination.id, name[:80])
 
         # Anything queued while this chat did not exist yet is not news to whoever just
         # connected — it is a wall of alerts for listings they never asked about. They want
@@ -110,6 +176,39 @@ async def claim_pairing(repo: Repo, code: str, chat_id: int, thread_id: int | No
             log.info("telegram.backlog_dropped", destination_id=destination.id, count=dropped)
         return destination.id
     return None
+
+
+async def remember_chat(repo: Repo, chat: Chat) -> None:
+    """Keep what the dashboard shows about a chat current: groups get renamed."""
+    for destination in await repo.list_destinations():
+        config = destination.config
+        if destination.kind != "telegram" or config.get("chat_id") != str(chat.id):
+            continue
+        updated = {**config, **chat_details(chat, config.get("topic_title"))}
+        if updated != config:
+            await repo.update_destination_config(destination.id, updated)
+
+
+async def refresh_chats(bot: Bot, repo: Repo) -> None:
+    """Ask Telegram about every connected chat once, as the bot starts.
+
+    Places connected before the dashboard kept chat names get theirs, renamed groups get
+    the new name, and a group Telegram turned into a supergroup while the bot was off
+    moves to its new id. A chat Telegram will not describe (the bot was removed from it)
+    is left as it is: sending is what finds out and says so.
+    """
+    chats = {
+        str(destination.config["chat_id"])
+        for destination in await repo.list_destinations(active_only=True)
+        if destination.kind == "telegram" and destination.config.get("chat_id")
+    }
+    for chat_id in sorted(chats):
+        try:
+            await remember_chat(repo, await bot.get_chat(chat_id))
+        except TelegramMigrateToChat as moved:
+            await move_telegram_chat(repo, chat_id, str(moved.migrate_to_chat_id))
+        except TelegramAPIError as exc:
+            log.info("telegram.chat_unreadable", chat_id=chat_id, error=exc.message)
 
 
 async def _pending_pairing_exists(repo: Repo) -> bool:
@@ -130,6 +229,7 @@ HELP_TEXT = (
     "/remove 3: delete search 3 (asks first)\n"
     "/add <Vinted search link>: watch it, with alerts in this chat\n"
     "/status: is everything still running\n"
+    "/dashboard: the link to your dashboard\n"
     "/start <code>: connect this chat to vinted-bot\n"
     "\n"
     "Or just paste a Vinted link: a search to watch it, a listing to follow its price and "
@@ -393,7 +493,7 @@ async def _status_text(repo: Repo) -> str:
             if search.last_success_at
             else "never"
         )
-        line = f"• {html.escape(search.name)} — {search.state}, last checked {last}"
+        line = f"• {html.escape(search.name)} · {search.state}, last checked {last}"
         if search.state == "failing" and search.last_error:
             line += f"\n  {html.escape(search.last_error[:120])}"
         lines.append(line)
@@ -430,8 +530,29 @@ async def _only_paired_chats(
     return None
 
 
+async def _count_use(
+    handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+    event: TelegramObject,
+    data: dict[str, Any],
+) -> Any:
+    """Usage statistics: which command or button was used, by its handler's name only."""
+    matched = data.get("handler")
+    name = getattr(getattr(matched, "callback", None), "__name__", "")
+    if name.startswith("_handle_"):
+        telemetry.event("bot_command", command=name.removeprefix("_handle_"))
+    return await handler(event, data)
+
+
 async def _handle_start(message: Message, command: CommandObject, repo: Repo) -> None:
     code = (command.args or "").strip()
+    if message.chat.type == "channel":
+        # A reply in a channel is a post every subscriber reads. The dashboard shows that
+        # it worked, and the used code is tidied away if the bot may delete posts.
+        if code and await claim_pairing(repo, code, message) is not None:
+            log.info("telegram.paired", chat_id=message.chat.id, chat_type="channel")
+            with contextlib.suppress(TelegramAPIError):
+                await message.delete()
+        return
     if not code:
         # Typing /start by hand is the common way to arrive here: the code travels in
         # the link, so a typed command carries nothing to match against.
@@ -446,8 +567,7 @@ async def _handle_start(message: Message, command: CommandObject, repo: Repo) ->
         await message.answer(f"Hello. This bot delivers Vinted alerts.{extra}")
         return
 
-    thread_id = message.message_thread_id
-    destination_id = await claim_pairing(repo, code, message.chat.id, thread_id)
+    destination_id = await claim_pairing(repo, code, message)
     if destination_id is None:
         await message.answer(
             "That link has expired or was already used. Generate a new one in "
@@ -468,6 +588,39 @@ async def _handle_help(message: Message) -> None:
 
 async def _handle_status(message: Message, repo: Repo) -> None:
     await message.answer(await _status_text(repo), parse_mode="HTML")
+
+
+async def _handle_dashboard(message: Message, repo: Repo, settings: Settings | None) -> None:
+    await message.answer(await dashboard_text(repo, settings), parse_mode="HTML")
+
+
+async def dashboard_text(repo: Repo, settings: Settings | None) -> str:
+    """Where to open the dashboard from the phone this is read on, or how to make that
+    possible: a link only this computer can open is a link that does nothing here."""
+    if settings is None or not settings.web_enabled:
+        return "The dashboard is switched off on this copy of vinted-bot."
+    url = reachable_dashboard(await managed.dashboard_url(settings, repo))
+    if url is None and (in_container() or managed.web_host_from_env(settings)):
+        # The phone switch doesn't apply here: the port mapping or the environment decide.
+        return (
+            "Open your dashboard at the address of the machine vinted-bot runs on, port "
+            f"{settings.web_port}.\n\nTo get a link here and in your alerts, set "
+            "<code>VINTED_BOT_WEB_PUBLIC_URL</code> to that address."
+        )
+    if url is None:
+        return (
+            "Your dashboard only opens on the computer vinted-bot runs on, at "
+            f"http://localhost:{settings.web_port}.\n\nTo open it on this phone too, turn on "
+            "<b>Settings, Open on your phone</b> in the dashboard, or run "
+            "<code>vinted-bot address --allow-network</code> on that computer."
+        )
+    host = urlparse(url).hostname or ""
+    note = (
+        "\n\nThis link works while your phone is on the same Wi-Fi as vinted-bot."
+        if is_local_address(host) and not host.startswith("100.")
+        else ""
+    )
+    return f'Your dashboard: <a href="{html.escape(url)}">{html.escape(url)}</a>{note}'
 
 
 async def _handle_list(message: Message, repo: Repo) -> None:
@@ -535,21 +688,40 @@ async def _handle_action(callback: CallbackQuery, repo: Repo) -> None:
         )
 
 
+async def _chat_renamed(message: Message, repo: Repo) -> None:
+    await remember_chat(repo, message.chat)
+
+
+async def _chat_upgraded(message: Message, repo: Repo) -> None:
+    """The group became a supergroup: its alerts and commands carry on under the new id."""
+    if message.migrate_to_chat_id is not None:
+        await move_telegram_chat(repo, str(message.chat.id), str(message.migrate_to_chat_id))
+
+
 async def _handle_anything_else(message: Message) -> None:
     await message.answer(f"I did not catch that. This is what I understand:\n{HELP_TEXT}")
 
 
-def build_dispatcher(repo: Repo, *, default_interval_s: int = 60) -> Dispatcher:
+def build_dispatcher(
+    repo: Repo, *, default_interval_s: int = 60, settings: Settings | None = None
+) -> Dispatcher:
     # Keyword arguments become workflow data, which aiogram hands to any handler that
     # names them as parameters.
-    dispatcher = Dispatcher(repo=repo, default_interval_s=default_interval_s)
+    dispatcher = Dispatcher(repo=repo, default_interval_s=default_interval_s, settings=settings)
     dispatcher.message.outer_middleware.register(_only_paired_chats)
     dispatcher.callback_query.outer_middleware.register(_only_paired_chats)
+    dispatcher.channel_post.outer_middleware.register(_only_paired_chats)
+    dispatcher.message.middleware.register(_count_use)
+    dispatcher.callback_query.middleware.register(_count_use)
 
     message = dispatcher.message
+    # Service messages first: they carry no text, and must not reach "anything else".
+    message.register(_chat_upgraded, F.migrate_to_chat_id)
+    message.register(_chat_renamed, F.new_chat_title)
     message.register(_handle_start, Command("start"))
     message.register(_handle_help, Command("help"))
     message.register(_handle_status, Command("status"))
+    message.register(_handle_dashboard, Command("dashboard"))
     message.register(_handle_list, Command("list"))
     message.register(_handle_pause, Command("pause"))
     message.register(_handle_resume, Command("resume"))
@@ -557,13 +729,47 @@ def build_dispatcher(repo: Repo, *, default_interval_s: int = 60) -> Dispatcher:
     message.register(_handle_add, Command("add"))
     message.register(_handle_link, F.text.regexp(_VINTED_LINK, mode="search"))
     message.register(_handle_anything_else, F.text)
+    # A channel only connects and keeps its name: whoever can post there is its admin, and
+    # the bot's replies would be posts everyone subscribed to reads.
+    dispatcher.channel_post.register(_handle_start, Command("start"))
+    dispatcher.channel_post.register(_chat_renamed, F.new_chat_title)
     dispatcher.callback_query.register(_handle_remove_choice, F.data.startswith(_REMOVE_PREFIX))
     dispatcher.callback_query.register(_handle_action, F.data.startswith(ACTION_PREFIX))
     return dispatcher
 
 
+# What Telegram suggests when someone types "/" in a chat with the bot. /start is left
+# out: it only means something with a pairing code.
+COMMAND_MENU = (
+    ("list", "Your searches and how each is doing"),
+    ("status", "Is everything still running"),
+    ("pause", "Stop a search: /pause 3"),
+    ("resume", "Restart a search: /resume 3"),
+    ("remove", "Delete a search: /remove 3"),
+    ("add", "Watch a Vinted search link: /add <link>"),
+    ("dashboard", "The link to your dashboard"),
+    ("help", "Every command, and what pasting a link does"),
+)
+
+
+async def publish_commands(bot: Bot) -> None:
+    """Register the command menu at every start, so it follows the running version. A
+    refusal costs the menu, never the bot."""
+    try:
+        await bot.set_my_commands(
+            [BotCommand(command=name, description=text) for name, text in COMMAND_MENU]
+        )
+    except TelegramAPIError as exc:
+        log.warning("telegram.commands_not_set", error=str(exc))
+
+
 async def run_bot(
-    token: str, *, repo: Repo, stop: asyncio.Event, default_interval_s: int = 60
+    token: str,
+    *,
+    repo: Repo,
+    stop: asyncio.Event,
+    default_interval_s: int = 60,
+    settings: Settings | None = None,
 ) -> None:
     """Poll Telegram for commands until `stop` is set, or polling itself gives up.
 
@@ -572,7 +778,13 @@ async def run_bot(
     Telegram refuses, and that error is raised here rather than at shutdown.
     """
     bot = Bot(token=token)
-    dispatcher = build_dispatcher(repo, default_interval_s=default_interval_s)
+    dispatcher = build_dispatcher(repo, default_interval_s=default_interval_s, settings=settings)
+    try:
+        async with asyncio.timeout(REFRESH_CHATS_S):
+            await publish_commands(bot)
+            await refresh_chats(bot, repo)
+    except TimeoutError:
+        log.info("telegram.chat_refresh_slow")
 
     polling = asyncio.create_task(dispatcher.start_polling(bot, handle_signals=False))
     stopping = asyncio.create_task(stop.wait())
@@ -596,6 +808,42 @@ BotRunner = Callable[[str, asyncio.Event], Coroutine[Any, Any, None]]
 RECHECK_TOKEN_S = 30.0
 
 
+# How long the bot waits before trying Telegram again after a network error, doubling up to
+# the most.
+NETWORK_RETRY_FIRST_S = 5.0
+NETWORK_RETRY_MAX_S = 300.0
+
+
+async def _run_through_network_errors(
+    token: str, bot_stop: asyncio.Event, repo: Repo, settings: Settings
+) -> None:
+    """Run the bot until it stops, starting it again after a network error. Any other
+    error, such as a token Telegram refuses, ends it."""
+    pause = NETWORK_RETRY_FIRST_S
+    while not bot_stop.is_set():
+        try:
+            await run_bot(
+                token,
+                repo=repo,
+                stop=bot_stop,
+                default_interval_s=settings.poll_default_interval_s,
+                settings=settings,
+            )
+            return
+        except TelegramNetworkError as exc:
+            # aiogram retries getUpdates by itself, but not the getMe polling starts
+            # with: a network not up yet at boot ended the bot until a restart (#50).
+            log.warning("telegram_bot.offline", error=str(exc), retry_in_s=pause)
+        except Exception as exc:
+            # The message never holds the token: aiogram puts the method name in it.
+            log.exception("telegram_bot.failed", error=str(exc))
+            return
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(pause):
+                await bot_stop.wait()
+        pause = min(pause * 2, NETWORK_RETRY_MAX_S)
+
+
 async def keep_running(
     settings: Settings,
     repo: Repo,
@@ -614,16 +862,7 @@ async def keep_running(
     """
 
     async def run_logged(token: str, bot_stop: asyncio.Event) -> None:
-        try:
-            await run_bot(
-                token,
-                repo=repo,
-                stop=bot_stop,
-                default_interval_s=settings.poll_default_interval_s,
-            )
-        except Exception as exc:
-            # The message never holds the token: aiogram puts the method name in it.
-            log.exception("telegram_bot.failed", error=str(exc))
+        await _run_through_network_errors(token, bot_stop, repo, settings)
 
     start = run or run_logged
     current: str | None = None

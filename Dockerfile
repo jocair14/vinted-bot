@@ -1,7 +1,7 @@
 # Build stage: resolve and install dependencies into a self-contained virtualenv.
 # Both base images are pinned by digest so a rebuild of the same commit gets the same bytes;
 # Dependabot moves the digests forward weekly.
-FROM ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256:9a9f205ad2f9aaf63597afef4042c455392f9253937028264b98226e91c09518 AS build
+FROM ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256:38698d254ca91aa02369aafb0d5eddad6b1a0efae58c9cbd692b2668a7f5ea24 AS build
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 
 # Runtime stage: the virtualenv and the code, nothing else.
-FROM python:3.13-slim-trixie@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
+FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 # Static so a local build carries them too; the publish workflow adds version and revision.
 LABEL org.opencontainers.image.title="vinted-bot" \

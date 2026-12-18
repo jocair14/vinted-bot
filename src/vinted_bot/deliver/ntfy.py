@@ -28,7 +28,9 @@ from typing import Any
 import httpx
 
 from vinted_bot.db.repo import PendingNotification
+from vinted_bot.deliver import contents
 from vinted_bot.deliver.base import SenderConfigError, SendResult
+from vinted_bot.deliver.enrich import Enrich, fill, wants_for
 from vinted_bot.deliver.ratelimit import TokenBucket
 from vinted_bot.deliver.render import BOT_NAME, ICON_URL, ListingView, view
 
@@ -70,8 +72,9 @@ def _priority(listing: ListingView, default: int) -> int:
     """
     if listing.silent:
         return SILENT_PRIORITY
-    if listing.deal is not None:
-        return STEAL_PRIORITY if listing.deal.tier == "steal" else DEAL_PRIORITY
+    # By the price, not the badge: hiding deal badges (Settings) must not make bargains quieter.
+    if listing.tier in {"steal", "deal"}:
+        return STEAL_PRIORITY if listing.tier == "steal" else DEAL_PRIORITY
     return default
 
 
@@ -92,16 +95,24 @@ def push(
     )
     lines = [
         first,
+        listing.ai_line,
+        listing.ai_warning,
         " · ".join(value for _, value in listing.facts),
         " · ".join(p for p in (listing.seller_login, listing.rating) if p),
-        f"{listing.flag} {listing.site} · {listing.search_name}".strip(),
+        listing.description,
+        " · ".join(
+            part
+            for part in (
+                f"{listing.flag} {listing.site}".strip() if listing.shows("found") else None,
+                listing.search_name if listing.shows("search") else None,
+            )
+            if part
+        ),
     ]
 
-    actions = []
-    if listing.can_buy:
-        actions.append({"action": "view", "label": labels.buy, "url": listing.buy_url})
+    actions = [{"action": "view", "label": labels.open, "url": listing.url}]
+    if listing.can_message:
         actions.append({"action": "view", "label": labels.message, "url": listing.message_url})
-    actions.append({"action": "view", "label": labels.open, "url": listing.url})
 
     tags = ["shopping_bags"]
     if listing.deal is not None:
@@ -171,8 +182,12 @@ class NtfySender:
         *,
         client: httpx.AsyncClient | None = None,
         bucket: TokenBucket | None = None,
+        enrich: Enrich | None = None,
     ) -> None:
         self._server, self._topic = _server_and_topic(config)
+        self._shown = contents.shown(config)
+        self._wants = wants_for(config)
+        self._enrich = enrich
         self._token = config.get("token")
         try:
             self._priority = int(config.get("priority") or DEFAULT_PRIORITY)
@@ -199,7 +214,7 @@ class NtfySender:
         """
         # Three buttons is ntfy's limit and buy, message and open fill it, so the
         # dashboard link has nowhere to go.
-        views = [(n, view(n, dashboard_url=None)) for n in batch]
+        views = [(n, view(n, dashboard_url=None, shown=self._shown)) for n in batch]
         listings = [(n, v) for n, v in views if n.kind == "listing"]
         single = [(n, v) for n, v in views if n.kind != "listing"]
         pushes = []
@@ -222,15 +237,23 @@ class NtfySender:
 
     async def send(self, batch: list[PendingNotification]) -> SendResult:
         delivered: list[int] = []
+        if len(batch) < DIGEST_FROM:
+            # A push of its own shows what the place asked for; a digest's lines do not.
+            batch = [await fill(self._enrich, self._wants, n) for n in batch]
         for body, outbox_ids in self._pushes(batch):
             remaining = [n.outbox_id for n in batch if n.outbox_id not in delivered]
+            # Only this push is tried; the rest wait their turn without spending a try.
+            untried = [outbox_id for outbox_id in remaining if outbox_id not in outbox_ids]
 
             await self._bucket.acquire()
             try:
                 response = await self._client.post(self._server, json=body, headers=self._headers())
             except httpx.HTTPError as exc:
                 return SendResult(
-                    delivered=delivered, retry=remaining, error=f"could not reach ntfy: {exc}"
+                    delivered=delivered,
+                    retry=outbox_ids,
+                    held=untried,
+                    error=f"could not reach ntfy: {exc}",
                 )
 
             if response.is_success:
@@ -248,7 +271,8 @@ class NtfySender:
                 return self._too_many(response, delivered, remaining)
             return SendResult(
                 delivered=delivered,
-                retry=remaining,
+                retry=outbox_ids,
+                held=untried,
                 error=f"ntfy answered {response.status_code}",
             )
         return SendResult.ok(delivered)
@@ -270,7 +294,7 @@ class NtfySender:
             )
         return SendResult(
             delivered=delivered,
-            retry=remaining,
+            held=remaining,
             retry_after_s=60.0,
             error="ntfy asked to slow down",
         )

@@ -17,15 +17,19 @@ from urllib.parse import quote
 
 import httpx
 
-from vinted_bot.config import Settings
 from vinted_bot.db.repo import Destination
 from vinted_bot.deals import TIERS
+from vinted_bot.deliver import contents
 from vinted_bot.deliver.base import SenderConfigError
 from vinted_bot.deliver.dispatcher import build_sender
 from vinted_bot.deliver.ntfy import DEFAULT_SERVER as DEFAULT_NTFY_SERVER
+from vinted_bot.engine import validation
 from vinted_bot.engine.validation import InvalidInputError
 
 KINDS = ("ntfy", "telegram", "discord", "apprise", "webhook")
+
+# Long enough for "Family group, Vinted deals", short enough for a card's title line.
+MAX_NAME = 80
 
 _DISCORD_WEBHOOK = re.compile(
     r"^(?:https?://)?(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/(\d+)/([\w-]+)",
@@ -35,7 +39,6 @@ _DISCORD_CHANNEL = re.compile(r"discord(?:app)?\.com/channels/", re.IGNORECASE)
 _NTFY_TOPIC = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ROLE_MENTION = re.compile(r"^(?:<@&|@&|&)?(\d{5,25})>?$")
 _USER_MENTION = re.compile(r"^(?:<@!?|user:\s*)(\d{5,25})>?$", re.IGNORECASE)
-_DIGITS = re.compile(r"^\d{1,25}$")
 _HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 _EMAIL = re.compile(r"^[^@\s]+@([^@\s]+\.[^@\s]+)$")
 _MAIL_SERVER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
@@ -220,13 +223,15 @@ def options(kind: str, form: Mapping[str, Any], config: dict[str, Any]) -> dict[
     # The 1.x threshold is replaced by the tiers just picked; the card showed it as those.
     updated.pop("min_deal_pct", None)
     updated["watch_alerts"] = bool(_field(form, "watch_alerts"))
+    if contents.parts_for(kind) and _field(form, "show_form"):
+        # Only what differs from the defaults is kept: see deliver/contents.py.
+        chosen = {str(value) for value in _tier_raw(form, "show")}
+        _set_or_drop(updated, "show", contents.changes(kind, chosen) or None)
     match kind:
         case "discord":
             _discord_options(form, updated)
         case "telegram":
-            updated["style"] = "gallery" if _field(form, "style") == "gallery" else "photo"
-            updated["silent"] = bool(_field(form, "silent"))
-            _set_or_drop(updated, "thread_id", _thread_id(_field(form, "thread_id")))
+            _telegram_options(form, updated)
         case "ntfy":
             _ntfy_options(form, updated)
         case "webhook":
@@ -241,14 +246,32 @@ def _set_or_drop(config: dict[str, Any], key: str, value: Any) -> None:
         config[key] = value
 
 
-def _thread_id(raw: str) -> str | None:
-    if not raw:
+def _thread(form: Mapping[str, Any], updated: dict[str, Any]) -> None:
+    before = updated.get("thread_id")
+    _set_or_drop(updated, "thread_id", validation.parse_thread_id(_field(form, "thread_id")))
+    if updated.get("thread_id") != before:
+        # Whatever was wrong was wrong with the old one.
+        updated.pop("thread_problem", None)
+
+
+def _telegram_options(form: Mapping[str, Any], updated: dict[str, Any]) -> None:
+    updated["style"] = "gallery" if _field(form, "style") == "gallery" else "photo"
+    updated["silent"] = bool(_field(form, "silent"))
+    before = updated.pop("message_thread_id", None) or updated.get("thread_id")
+    _thread(form, updated)
+    if updated.get("thread_id") != before:
+        # The topic's name was the old topic's.
+        updated.pop("topic_title", None)
+
+
+def place_name(form: Mapping[str, Any]) -> str | None:
+    """The name typed on a place's card, or None when the form has no name box."""
+    if "name" not in form:
         return None
-    if _DIGITS.match(raw) is None:
-        raise InvalidInputError(
-            "thread_id", "The thread or topic is a number. Leave it empty for the main channel."
-        )
-    return raw
+    name = _field(form, "name")[:MAX_NAME]
+    if not name:
+        raise InvalidInputError("name", "Give it a name, so you can tell it from the others.")
+    return name
 
 
 def _discord_options(form: Mapping[str, Any], updated: dict[str, Any]) -> None:
@@ -256,7 +279,7 @@ def _discord_options(form: Mapping[str, Any], updated: dict[str, Any]) -> None:
     updated["style"] = "compact" if _field(form, "style") == "compact" else "card"
     updated["silent"] = bool(_field(form, "silent"))
     _set_or_drop(updated, "mention", discord_mention(_field(form, "mention")))
-    _set_or_drop(updated, "thread_id", _thread_id(_field(form, "thread_id")))
+    _thread(form, updated)
     _set_or_drop(updated, "username", _field(form, "username")[:80])
     avatar = _field(form, "avatar_url")
     if avatar and not avatar.startswith("https://"):
@@ -310,21 +333,26 @@ def parse_headers(raw: str) -> dict[str, str]:
     return headers
 
 
+def _tier_raw(form: Any, key: str) -> list[Any]:
+    """Every value of a field that can be ticked more than once."""
+    return list(form.getlist(key) if hasattr(form, "getlist") else form.get(key) or [])
+
+
 def _tier_list(form: Any, key: str) -> list[str]:
-    raw = form.getlist(key) if hasattr(form, "getlist") else form.get(key) or []
+    raw = _tier_raw(form, key)
     return [tier for tier in TIERS if tier in {str(value) for value in raw}]
 
 
-def check(kind: str, config: dict[str, Any], settings: Settings, http: httpx.AsyncClient) -> None:
+def check(kind: str, config: dict[str, Any], http: httpx.AsyncClient) -> None:
     """Ask the real sender whether it can work with this config. Raises InvalidInputError."""
     if kind == "telegram":
         return
     try:
         build_sender(
             Destination(id=0, kind=kind, name=kind, config=config),
-            settings,
             http,
-            telegram_token=None,
+            bot_token=None,
+            dashboard_url=None,
         )
     except SenderConfigError as exc:
         raise InvalidInputError("config", f"That won't work: {exc}.") from exc

@@ -46,6 +46,8 @@ class ParsedSearch:
     poll_interval_s: int
     filters: dict[str, Any]
     destination_ids: list[int]
+    # The thread or topic picked for some of those places; None for the place's own.
+    threads: dict[int, str | None] = field(default_factory=dict)
 
 
 def _ids(raw: str) -> str:
@@ -86,6 +88,7 @@ def default_values(*, tld: str, interval: int, color: str) -> dict[str, Any]:
         "seller_min_rating": "",
         "seller_min_reviews": "",
         "skip_unrated_sellers": False,
+        "skip_business_sellers": False,
         "countries": [],
         "interval": str(interval),
         "max_age_min": "",
@@ -102,14 +105,20 @@ def default_values(*, tld: str, interval: int, color: str) -> dict[str, Any]:
         "resale_fee_pct": "",
         "resale_shipping": "",
         "min_margin": "",
+        "ai_wish": "",
+        "ai_mode": "off",
+        "ai_photos": False,
         "resume": False,
     }
 
 
-def values_from_query(query: Query, routes: list[int]) -> dict[str, Any]:
+def values_from_query(
+    query: Query, routes: list[int], threads: dict[int, str] | None = None
+) -> dict[str, Any]:
     """The editor filled in from a stored search."""
     params = query.params
     return {
+        **{f"thread_{place}": thread for place, thread in (threads or {}).items()},
         "name": query.name,
         "tld": query.tld,
         "link": "",
@@ -127,6 +136,7 @@ def values_from_query(query: Query, routes: list[int]) -> dict[str, Any]:
         "seller_min_rating": f"{query.seller_min_rating:g}" if query.seller_min_rating else "",
         "seller_min_reviews": str(query.seller_min_reviews or ""),
         "skip_unrated_sellers": query.skip_unrated_sellers,
+        "skip_business_sellers": query.skip_business_sellers,
         "countries": list(query.countries or []),
         "interval": str(query.poll_interval_s),
         "max_age_min": str(query.max_age_min or ""),
@@ -143,6 +153,9 @@ def values_from_query(query: Query, routes: list[int]) -> dict[str, Any]:
         "resale_fee_pct": f"{query.resale_fee_pct:g}" if query.resale_fee_pct is not None else "",
         "resale_shipping": _plain(query.resale_shipping),
         "min_margin": _plain(query.min_margin),
+        "ai_wish": query.ai_wish or "",
+        "ai_mode": query.ai_mode,
+        "ai_photos": query.ai_photos,
         "resume": False,
     }
 
@@ -206,12 +219,24 @@ def values_from_form(form: Any) -> dict[str, Any]:
             "resale_fee_pct",
             "resale_shipping",
             "min_margin",
+            "ai_wish",
+            "ai_mode",
         )
     }
-    for flag in ("deal_on", "skip_unrated_sellers", "quiet_on", "resume"):
+    for flag in (
+        "deal_on",
+        "skip_unrated_sellers",
+        "skip_business_sellers",
+        "quiet_on",
+        "ai_photos",
+        "resume",
+    ):
         values[flag] = bool(_text(form, flag))
     for many in ("countries", "dest", "extra_tlds"):
         values[many] = _list(form, many)
+    for key in form:
+        if key.startswith("thread_") and key.removeprefix("thread_").isdigit():
+            values[key] = _text(form, key)
     values["labels"] = values["labels"] or "{}"
     values["extra_params"] = values["extra_params"] or "{}"
     return values
@@ -280,13 +305,12 @@ def parse_search(values: dict[str, Any], *, default_interval: int) -> ParsedSear
         values["quiet_end"] if values["quiet_on"] else None,
         values["quiet_mode"] or "hold",
     )
+    ai_wish, ai_mode = validation.parse_ai(values["ai_wish"], values["ai_mode"] or "off")
     filters: dict[str, Any] = {
         "max_total_price": max_price,
         "min_total_price": min_price,
         "include_terms": validation.parse_words(values["include_terms"], field="include_terms"),
-        "banned_keywords": validation.parse_words(
-            values["banned_keywords"], field="banned_keywords"
-        ),
+        "banned_keywords": validation.parse_excluded_words(values["banned_keywords"]),
         "regex": validation.parse_regex(values["regex"]),
         "deal_only_pct": (
             validation.parse_percent(values["deal_only_pct"], field="deal_only_pct")
@@ -298,6 +322,7 @@ def parse_search(values: dict[str, Any], *, default_interval: int) -> ParsedSear
             values["seller_min_reviews"], field="seller_min_reviews"
         ),
         "skip_unrated_sellers": values["skip_unrated_sellers"],
+        "skip_business_sellers": values["skip_business_sellers"],
         "countries": validation.parse_countries(values["countries"]) or None,
         "max_age_min": validation.parse_minutes(values["max_age_min"], field="max_age_min"),
         "quiet_start": quiet_start,
@@ -308,13 +333,20 @@ def parse_search(values: dict[str, Any], *, default_interval: int) -> ParsedSear
         "notes": validation.parse_notes(values["notes"]),
         "extra_tlds": validation.parse_tlds(values["extra_tlds"], primary=tld),
         **_resale(values),
+        "ai_wish": ai_wish,
+        "ai_mode": ai_mode,
+        "ai_photos": values["ai_photos"],
     }
     name = validation.parse_name(
         values["name"], fallback=validation.default_search_name(params, tld)
     )
     interval = validation.parse_interval(values["interval"], default=default_interval)
     destinations = [int(raw) for raw in values["dest"] if str(raw).isdigit()]
-    return ParsedSearch(name, url, tld, params, interval, filters, destinations)
+    threads = {
+        place: validation.parse_thread_id(values.get(f"thread_{place}"), field=f"thread_{place}")
+        for place in destinations
+    }
+    return ParsedSearch(name, url, tld, params, interval, filters, destinations, threads)
 
 
 def _resale(values: dict[str, Any]) -> dict[str, Any]:
@@ -365,4 +397,6 @@ def best_effort(
             trial[exc.field] = [] if isinstance(trial[exc.field], list) else ""
             if exc.field in {"quiet_start", "quiet_end", "quiet_mode"}:
                 trial["quiet_on"] = False
+            if exc.field in {"ai_wish", "ai_mode"}:
+                trial["ai_mode"] = "off"
     return None, errors

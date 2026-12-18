@@ -79,15 +79,14 @@ async def test_ntfy_shows_the_photo_and_opens_the_listing() -> None:
     )
 
 
-async def test_ntfy_offers_three_buttons_at_most() -> None:
+async def test_ntfy_offers_open_and_message() -> None:
     recorder = Recorder()
 
     await ntfy(recorder).send([notification(1)])
 
     assert [a["label"] for a in recorder.payload()["actions"]] == [
-        "Buy",
-        "Message seller",
         "Open on Vinted",
+        "Message seller",
     ]
 
 
@@ -160,7 +159,7 @@ async def test_ntfy_asking_to_slow_down_waits_a_minute() -> None:
 
     result = await ntfy(recorder).send([notification(1)])
 
-    assert (result.retry, result.retry_after_s, result.pause_until) == ([1], 60.0, None)
+    assert (result.held, result.retry_after_s, result.pause_until) == ([1], 60.0, None)
 
 
 async def test_ntfy_s_daily_limit_pauses_the_destination_until_midnight_utc() -> None:
@@ -402,6 +401,33 @@ async def test_a_vanished_webhook_endpoint_is_switched_off() -> None:
     assert result.permanent_error is not None
 
 
+async def test_a_webhook_that_refuses_us_is_switched_off() -> None:
+    result = await hook(Recorder(httpx.Response(401))).send([notification(1)])
+
+    assert result.permanent_error is not None
+
+
+async def test_a_payload_the_webhook_rejects_is_not_sent_again() -> None:
+    """A 400 used to be retried six times with the same payload."""
+    result = await hook(Recorder(httpx.Response(400))).send([notification(1)])
+
+    assert (result.retry, result.held, result.permanent_error) == ([], [], None)
+
+
+async def test_a_webhook_that_timed_out_on_its_side_is_tried_again() -> None:
+    result = await hook(Recorder(httpx.Response(408))).send([notification(1)])
+
+    assert (result.retry, result.permanent_error) == ([1], None)
+
+
+async def test_a_webhook_asking_us_to_wait_is_waited_for() -> None:
+    recorder = Recorder(httpx.Response(429, headers={"Retry-After": "3"}))
+
+    result = await hook(recorder).send([notification(1)])
+
+    assert (result.held, result.retry_after_s) == ([1], 3.0)
+
+
 # --- Apprise -----------------------------------------------------------------------------
 
 # Apprise's own extension point: a made-up URL scheme handled in-process, so these tests
@@ -423,6 +449,11 @@ def _capture(
         }
     )
     return _answer["ok"]
+
+
+@notify(on="vsfail")  # type: ignore[untyped-decorator,no-untyped-call]
+def _refuse(body: str, title: str, notify_type: str, *args: Any, **kwargs: Any) -> bool:
+    return False
 
 
 @pytest.fixture(autouse=True)
@@ -541,3 +572,10 @@ async def test_a_silent_apprise_alert_is_still_delivered() -> None:
     result = await AppriseSender({"urls": ["vstest://"]}).send([notification(1, silent=True)])
 
     assert (result.delivered, len(_received)) == ([1], 1)
+
+
+async def test_apprise_does_not_repeat_an_alert_on_services_that_already_have_it() -> None:
+    """One failing service of two used to send the alert again to both."""
+    result = await AppriseSender({"urls": ["vstest://", "vsfail://"]}).send([notification(1)])
+
+    assert (result.delivered, result.retry, len(_received)) == ([1], [], 1)

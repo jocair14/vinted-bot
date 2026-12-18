@@ -41,14 +41,15 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from vinted_bot import managed
+from vinted_bot import managed, telemetry
+from vinted_bot.ai.hub import AiHub
 from vinted_bot.config import Settings
 from vinted_bot.db.repo import Repo
 from vinted_bot.engine.self_update import Updater
 from vinted_bot.log import get_logger
 from vinted_bot.vinted.client import VintedClient
 from vinted_bot.vinted.taxonomy import Taxonomy
-from vinted_bot.web import core, security
+from vinted_bot.web import core, security, usage
 from vinted_bot.web.preview import PreviewService
 from vinted_bot.web.routes import (
     access,
@@ -63,6 +64,7 @@ from vinted_bot.web.routes import (
     watchlist,
     welcome,
 )
+from vinted_bot.web.routes import ai as ai_settings
 
 log = get_logger(__name__)
 
@@ -71,7 +73,14 @@ SESSION_COOKIE = core.SESSION_COOKIE
 # Reachable without signing in: the sign-in page itself, the container health check,
 # the files the sign-in page needs, and the RSS feed (which checks its own key).
 _PUBLIC_PREFIXES = ("/static/", "/rss/")
-_PUBLIC_PATHS = {"/login", "/healthz", "/manifest.webmanifest", "/favicon.ico"}
+_PUBLIC_PATHS = {
+    "/login",
+    "/healthz",
+    "/manifest.webmanifest",
+    "/favicon.ico",
+    "/sw.js",
+    "/offline",
+}
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
@@ -91,13 +100,15 @@ def create_app(
     http: httpx.AsyncClient | None = None,
     updater: Updater | None = None,
     telegram_token_changed: asyncio.Event | None = None,
+    ai: AiHub | None = None,
 ) -> FastAPI:
     """The dashboard. `client` enables live previews and the reachability check.
 
     `http` is used for test sends and the Telegram lookup; one is opened with the app
     when not given. `updater` is the running app's; a dashboard on its own gets one that
     stops only itself. `telegram_token_changed` is set when the bot's token changes, so
-    the running app can restart the bot on it.
+    the running app can restart the bot on it. `ai` is the running app's AI connection;
+    a dashboard on its own loads one from the database.
     """
     stop = stop or asyncio.Event()
     context = core.WebContext(
@@ -110,6 +121,7 @@ def create_app(
         stop=stop,
         previews=PreviewService(client) if client is not None else None,
         telegram_token_changed=telegram_token_changed or asyncio.Event(),
+        ai=ai,
     )
     allowed_hosts = security.allowed_hosts(settings)
 
@@ -117,6 +129,9 @@ def create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await security.sync_password(repo, settings.web_auth_token)
         context.http = http or httpx.AsyncClient(timeout=20.0)
+        if context.ai is None:
+            context.ai = AiHub(repo, context.http)
+            await context.ai.load()
         try:
             yield
         finally:
@@ -124,7 +139,15 @@ def create_app(
             if http is None:
                 await context.http.aclose()
 
-    app = FastAPI(title="vinted-bot", docs_url=None, redoc_url=None, lifespan=lifespan)
+    app = FastAPI(
+        title="vinted-bot",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+        # Nothing here collects OpenTelemetry data, and FastAPI's built-in telemetry broke
+        # every page with opentelemetry-api 1.46, which fresh installs picked up (issue #46).
+        telemetry={"tracing": False, "metrics": False, "logs": False},
+    )
     app.state.ctx = context
 
     @app.middleware("http")
@@ -161,6 +184,7 @@ def create_app(
                 return RedirectResponse(f"/login?next={quote(target, safe='/')}", status_code=303)
             return JSONResponse({"error": "Sign in first."}, status_code=401)
         response = await call_next(request)
+        usage.record(request, response)
         if path.startswith("/static/") and "v" in request.query_params:
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -179,6 +203,7 @@ def create_app(
         watchlist,
         stats,
         settings_page,
+        ai_settings,
         updating,
         welcome,
     ):
@@ -224,6 +249,7 @@ def create_app(
         # Starlette logs the traceback and re-raises after this; the handler only makes
         # sure the person sees a page that says what to do instead of plain text.
         log.error("web.unhandled", path=request.url.path, error=type(exc).__name__)
+        telemetry.capture_exception(exc, where="web.unhandled", handled=False)
         return await _problem(
             request,
             500,
@@ -353,6 +379,7 @@ async def serve(
     watch_kinds: frozenset[str] = frozenset(),
     updater: Updater | None = None,
     telegram_token_changed: asyncio.Event | None = None,
+    ai: AiHub | None = None,
 ) -> None:
     """Run the web UI until the app shuts down, moving it when phone access changes.
 
@@ -370,6 +397,7 @@ async def serve(
         stop=stop,
         updater=updater,
         telegram_token_changed=telegram_token_changed,
+        ai=ai,
     )
     context: core.WebContext = app.state.ctx
     # The app's startup and shutdown run once around every server below, not per server.
