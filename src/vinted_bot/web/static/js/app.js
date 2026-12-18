@@ -873,7 +873,7 @@ async function mark(card, value) {
   function bumpNew(n) {
     unseen += n;
     $$("[data-new-count]").forEach((c) => { c.textContent = unseen; c.hidden = !unseen; });
-    if (document.hidden) document.title = `(${unseen}) New finds · vinted-bot`;
+    if (document.hidden) document.title = `(${unseen}) New finds · KO Finds`;
   }
   document.addEventListener("visibilitychange", () => { if (!document.hidden) document.title = baseTitle; });
   /* A page left open for days kept every find it was ever sent, photo and all, until the

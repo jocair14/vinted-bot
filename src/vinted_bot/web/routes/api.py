@@ -296,14 +296,14 @@ async def manifest() -> JSONResponse:
     icon = core.static
     body: dict[str, Any] = {
         "id": "/",
-        "name": "vinted-bot",
-        "short_name": "vinted-bot",
+        "name": "KO Finds",
+        "short_name": "KO Finds",
         "description": "New Vinted listings for your searches, as they appear.",
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
-        "background_color": "#ffffff",
-        "theme_color": "#007782",
+        "background_color": "#0a0a0c",
+        "theme_color": "#0a0a0c",
         "icons": [
             {"src": icon("img/icons/icon-192.png"), "sizes": "192x192", "type": "image/png"},
             {"src": icon("img/icons/icon-512.png"), "sizes": "512x512", "type": "image/png"},

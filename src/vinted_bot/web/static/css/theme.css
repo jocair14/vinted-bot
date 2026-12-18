@@ -1,0 +1,186 @@
+/* KO Finds theme
+ *
+ * Loaded after tokens.css and app.css. It only overrides: the original files stay
+ * untouched, so "Sync fork" keeps working without merge conflicts.
+ *
+ * Look: black ring-side dark, one hot fight-orange, condensed uppercase type, sharp corners.
+ * Always dark: this theme has one identity, so the light/dark switch is hidden.
+ */
+
+@font-face { font-family: "Barlow Condensed"; font-style: normal; font-weight: 600; font-display: swap; src: url("../fonts/barlow-condensed-latin-600-normal.woff2") format("woff2"); }
+@font-face { font-family: "Barlow Condensed"; font-style: normal; font-weight: 700; font-display: swap; src: url("../fonts/barlow-condensed-latin-700-normal.woff2") format("woff2"); }
+@font-face { font-family: "Barlow Condensed"; font-style: normal; font-weight: 800; font-display: swap; src: url("../fonts/barlow-condensed-latin-800-normal.woff2") format("woff2"); }
+@font-face { font-family: "Barlow"; font-style: normal; font-weight: 400; font-display: swap; src: url("../fonts/barlow-latin-400-normal.woff2") format("woff2"); }
+@font-face { font-family: "Barlow"; font-style: normal; font-weight: 500; font-display: swap; src: url("../fonts/barlow-latin-500-normal.woff2") format("woff2"); }
+@font-face { font-family: "Barlow"; font-style: normal; font-weight: 600; font-display: swap; src: url("../fonts/barlow-latin-600-normal.woff2") format("woff2"); }
+@font-face { font-family: "Barlow"; font-style: normal; font-weight: 700; font-display: swap; src: url("../fonts/barlow-latin-700-normal.woff2") format("woff2"); }
+
+/* Three :root in a row beat every theme block in tokens.css, light, dark and system. */
+:root:root:root {
+  color-scheme: dark;
+
+  --c-primary: #ff4b1f;
+  --c-primary-rgb: 255, 75, 31;
+  --c-primary-hover: #ff6a43;
+  --c-primary-lip: #8a2108;
+  --c-on-primary: #0a0a0c;
+  --c-primary-medium: #7a2a17;
+  --c-primary-light: #3a1a12;
+  --c-primary-tint: #231411;
+
+  --c-ink: #f5f2ea;
+  --c-ink-rgb: 245, 242, 234;
+  --c-text-2: #b4b0a6;
+  --c-text-3: #8d897f;
+  --c-control: #4a4a52;
+  --c-control-input: #6a6a73;
+  --c-control-strong: #8a8a93;
+  --c-line: #2b2b32;
+  --c-fill: #1f1f25;
+  --c-page: #0a0a0c;
+  --c-surface: #141417;
+  --c-surface-2: #101013;
+  --c-border: rgba(245, 242, 234, .14);
+  --c-border-faint: rgba(245, 242, 234, .08);
+  --c-scrim: rgba(0, 0, 0, .74);
+  --c-on-photo: #ffffff;
+
+  --c-success: #3ddc84;
+  --c-success-ink: #6ff0a6;
+  --c-success-tint: #10241a;
+  --c-success-light: #1b4a33;
+  --c-danger: #ff5470;
+  --c-danger-ink: #ff8ea1;
+  --c-danger-tint: #2a1219;
+  --c-danger-light: #5c2431;
+  --c-amber: #ffc700;
+  --c-amber-ink: #ffd84d;
+  --c-amber-tint: #2a2209;
+  --c-amber-light: #4a3b0a;
+
+  --field-teal: #1b1b21;
+  --field-sun: #2d2409;
+  --field-lilac: #241c33;
+  --field-mint: #11291c;
+  --field-rose: #34141b;
+  --field-ink: #f5f2ea;
+
+  --s-1: #3987e5; --s-2: #ff7a45; --s-3: #ffc700; --s-4: #e87ba4;
+  --s-5: #3ddc84; --s-6: #9085e9; --s-7: #1fd1a0;
+
+  --st-watching: #3ddc84;
+  --st-quiet: #8d897f;
+  --st-stuck: #ffc700;
+  --st-paused: #8d897f;
+  --st-blocked: #ff5470;
+
+  --font-ui: "Barlow", "Helvetica Neue", Arial, sans-serif;
+  --font-display: "Barlow Condensed", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --fw-semibold: 600;
+  --fw-display: 800;
+  --fs-body: 16px;
+  --fs-sm: 14px;
+  --fs-xs: 12.5px;
+  --fs-h2: 24px;
+
+  --r-photo: 3px;
+  --r-control: 4px;
+  --r-card: 6px;
+  --r-choice: 6px;
+  --r-field: 8px;
+  --r-pill: 4px;
+
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, .7), 0 2px 6px rgba(0, 0, 0, .5);
+  --shadow-thumb: 0 1px 2px rgba(0, 0, 0, .6);
+}
+
+/* One identity: no light/dark switch. */
+[data-theme-toggle] { display: none !important; }
+
+/* ── Page ───────────────────────────────────────────────────────── */
+body {
+  background-color: var(--c-page);
+  background-image: repeating-linear-gradient(135deg, rgba(255, 255, 255, .018) 0 1px, transparent 1px 10px);
+  font-family: var(--font-ui);
+}
+
+/* ── Headings: condensed, uppercase, loud ───────────────────────── */
+.t-display, .t-h1, .t-h2, .watchband__head .t-h2, .modal__head .t-h2 {
+  text-transform: uppercase;
+  letter-spacing: .02em;
+}
+.t-display { line-height: 1; }
+.t-h1 { font-size: clamp(30px, 3vw, 40px); }
+
+/* ── Top bar ────────────────────────────────────────────────────── */
+.topbar { border-bottom: 0; box-shadow: inset 0 3px 0 var(--c-primary), 0 1px 0 var(--c-border); }
+.brand { gap: 12px; }
+.brand__mark { background: conic-gradient(var(--c-primary) calc(var(--tick, .62) * 1turn), #3a3a42 0); }
+.brand__mark img { background: var(--c-primary); object-fit: contain; padding: 5px; }
+.brand__name {
+  display: inline-block;
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  transform: skewX(-9deg);
+}
+.brand__name span { color: var(--c-primary); }
+
+.navrow { border-top: 1px solid var(--c-border-faint); }
+.navrow__link {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.navrow__link[aria-current="page"] { font-weight: 800; }
+.navrow__link[aria-current="page"]::after { height: 3px; border-radius: 0; left: 10px; right: 10px; }
+
+/* ── Buttons ────────────────────────────────────────────────────── */
+.btn {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.btn--sm { font-size: 14.5px; }
+.btn--primary { box-shadow: 0 3px 0 var(--lip), 0 0 22px rgba(var(--c-primary-rgb), .22); }
+.btn--link { text-transform: none; letter-spacing: 0; font-family: var(--font-ui); }
+.tabbar a, .tabbar button {
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+/* ── Switch keeps its round shape even with square corners elsewhere ── */
+.switch input { border-radius: 999px; }
+.pulse, .pulse::after { border-radius: 50%; }
+
+/* ── Cards and listings ─────────────────────────────────────────── */
+.card { box-shadow: var(--ring); background: var(--c-surface); }
+.card:hover { box-shadow: inset 0 0 0 1px rgba(var(--c-primary-rgb), .45); }
+.field-panel { border: 1px solid var(--c-border); }
+.item__media { box-shadow: 0 0 0 1px var(--c-border-faint); }
+.item:hover .item__media { box-shadow: 0 0 0 2px var(--c-primary); }
+.badge, .chip { font-family: var(--font-display); letter-spacing: .06em; text-transform: uppercase; font-weight: 700; }
+.badge { font-size: 13px; }
+.badge--deal { color: #0a0a0c; }
+
+/* ── Banners: flat strips with a hard accent edge ───────────────── */
+.banner { border-bottom: 0; border-left: 4px solid var(--c-primary); }
+.banner--sun { border-left-color: var(--c-amber); }
+.banner--danger { border-left-color: var(--c-danger); }
+.banner--ink { background: var(--c-fill); color: var(--c-ink); border-left-color: var(--c-text-3); }
+.banner--ink .btn--secondary { color: var(--c-ink); box-shadow: inset 0 0 0 1.5px var(--c-control); }
+
+/* ── Footer ─────────────────────────────────────────────────────── */
+.footer { background: var(--c-surface-2); }
+.footer a:hover { color: var(--c-primary); }
+
+/* ── Inputs ─────────────────────────────────────────────────────── */
+input, select, textarea { font-family: var(--font-ui); }
+::selection { background: var(--c-primary); color: #0a0a0c; }

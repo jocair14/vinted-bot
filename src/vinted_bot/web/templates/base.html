@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>{% block title %}Finds{% endblock %} · vinted-bot</title>
+  <title>{% block title %}Finds{% endblock %} · KO Finds</title>
   {% include "partials/head.html" %}
 </head>
 <body class="{% block body_class %}{% endblock %}" data-theme-pref="{{ app.theme if app else 'system' }}"{% if app and app.guess_timezone %} data-guess-tz{% endif %}>
@@ -22,11 +22,11 @@
 
 <header class="topbar">
   <div class="container topbar__row">
-    <a class="brand" href="{{ url('home') }}" aria-label="vinted-bot, your finds">
-      <span class="brand__mark" style="--tick: {{ app.tick if app else 1 }}" data-tick="{{ app.next_check_s if app and app.next_check_s is not none else '' }}" title="{% if app and app.next_check_s is not none %}Next check in {{ app.next_check_s }} seconds{% else %}vinted-bot{% endif %}">
-        <img src="{{ static('img/mags/mags-head.webp') }}" alt="">
+    <a class="brand" href="{{ url('home') }}" aria-label="KO Finds, your finds">
+      <span class="brand__mark" style="--tick: {{ app.tick if app else 1 }}" data-tick="{{ app.next_check_s if app and app.next_check_s is not none else '' }}" title="{% if app and app.next_check_s is not none %}Next check in {{ app.next_check_s }} seconds{% else %}KO Finds{% endif %}">
+        <img src="{{ static('img/brand/emblem-bolt.svg') }}" alt="">
       </span>
-      <span class="brand__name"><span>vinted-</span>bot</span>
+      <span class="brand__name"><span>KO</span>FINDS</span>
     </a>
     <form class="topbar__search searchbar" role="search" action="{{ url('home') }}">
       {{ ui.icon("search", "i-sm") }}
@@ -67,8 +67,8 @@
 
 <footer class="footer">
   <div class="container footer__row">
-    <span>vinted-bot {{ app.version if app else "" }}. Independent open-source tool. Not affiliated with, endorsed by, or connected to Vinted.</span>
-    <span class="row"><a href="https://github.com/jasp-nerd/vinted-bot">Source code</a><a href="{{ url('settings') }}#about">Help and legal</a>{% if app and app.auth %}<form method="post" action="/logout" style="display:inline"><button class="btn btn--link" type="submit">Sign out</button></form>{% endif %}</span>
+    <span>KO Finds. Independent tool, built on the open-source vinted-bot (MIT {{ app.version if app else "" }}). Not affiliated with, endorsed by, or connected to Vinted.</span>
+    <span class="row"><a href="https://github.com/jocair14/vinted-bot">Source code</a><a href="{{ url('settings') }}#about">Help and legal</a>{% if app and app.auth %}<form method="post" action="/logout" style="display:inline"><button class="btn btn--link" type="submit">Sign out</button></form>{% endif %}</span>
   </div>
 </footer>
 

@@ -4,9 +4,11 @@
 <svg class="i {{ cls }}" aria-hidden="true"><use href="#i-{{ name }}"></use></svg>
 {%- endmacro %}
 
-{# Mags is decorative everywhere: the text next to him always says the same thing. #}
+{# The emblem is decorative everywhere: the text next to it always says the same thing.
+   The macro keeps its old name so every page that calls it stays untouched. #}
 {% macro mags(pose, cls="", w=None) -%}
-<img class="mags {{ cls }}" src="{{ static('img/mags/mags-' ~ pose ~ '.webp') }}" alt=""{% if w %} width="{{ w }}"{% endif %} loading="lazy" decoding="async">
+{%- set art = {"worried": "warn", "alert": "warn", "sleep": "sleep", "cheer": "win", "parcel": "win"}.get(pose, "scope") -%}
+<img class="mags {{ cls }}" src="{{ static('img/brand/emblem-' ~ art ~ '.svg') }}" alt=""{% if w %} width="{{ w }}"{% endif %} loading="lazy" decoding="async">
 {%- endmacro %}
 
 {% macro status(st, label) -%}
